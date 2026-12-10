@@ -11,6 +11,7 @@
 #include "../engine/ww_engine.h"
 #include "../engine/ww_math.h"
 #include "../engine/ww_tables.h"
+#include "../engine/ww_fx.h"
 
 #define SR 44117.647f                 /* the FM-1's rate: 24 MHz / 544 */
 static int fails;
@@ -104,7 +105,6 @@ static void test_alias(void)
 
 /* ---- clicks: a click is a sudden bend in the wave. The largest second difference (x[i] - 2 x[i-1] + x[i-2]) during a change,
  * against the note's peak, in dB. A held sine at 131 Hz gives about -69 dB; a voice cut dead in mid-wave gives about 0 dB. */
-static double max_step(const float *x, int a, int b) { double m = 0; for (int i = a + 1; i < b; i++) { double d = fabs(x[i] - x[i - 1]); if (d > m) m = d; } return m; }
 static double bend_db(const float *x, int a, int b, double peak)
 {
     double m = 0; for (int i = a + 2; i < b; i++) { double d = fabs(x[i] - 2 * x[i - 1] + x[i - 2]); if (d > m) m = d; }
@@ -146,8 +146,8 @@ static void test_clicks(void)
     ww_init(&E, SR);
     ww_set_param(&E, WW_P_POS, 1);
     int32_t a[WW_BLOCK], b[WW_BLOCK]; int blocks = 0;
-    blk(a, b); const float first = E.pos.cur;
-    while (E.pos.cur < 1 && blocks < 1000) { blk(a, b); blocks++; }
+    blk(a, b); const float first = E.gl[WW_P_POS].cur;
+    while (E.gl[WW_P_POS].cur < 1 && blocks < 1000) { blk(a, b); blocks++; }
     const float ms = (blocks + 1) * WW_BLOCK * 1000.f / SR;
     printf("  position jump: %.3f after one block, there after %.1f ms\n", first, ms);
     CHECK(first < 0.1f && ms > 13 && ms < 17, "position glide %.3f, %.1f ms", first, ms);
@@ -169,6 +169,150 @@ static void test_table_change(void)
     free(x);
 }
 
+
+/* ---- filter: LP 24 at 1 kHz takes the saw's 8th harmonic (4.2 kHz, note 60) down by 30 dB or more; high resonance stays finite */
+static double band_db(const float *x, int n, double f)
+{
+    double re = 0, im = 0, en = 0;
+    for (int i = n - 8192; i < n; i++) { const double w = 0.5 - 0.5 * cos(2 * M_PI * (i - (n - 8192)) / 8192.0); re += x[i] * w * cos(2 * M_PI * f * i / SR); im += x[i] * w * sin(2 * M_PI * f * i / SR); en += 1; }
+    return 10 * log10((re * re + im * im) / (en * en) + 1e-30);
+}
+static void test_filter(void)
+{
+    double h[2];
+    for (int k = 0; k < 2; k++) {
+        ww_init(&E, SR);
+        ww_set_param(&E, WW_P_TABLE, find_table("Sine to Saw")); ww_set_param(&E, WW_P_POS, 1); ww_set_param(&E, WW_P_SUS, 1);
+        if (k) { ww_set_param(&E, WW_P_FTYPE, 2); ww_set_param(&E, WW_P_CUT, 1000); }
+        settle(); ww_note_on(&E, 60, 1);
+        float *x = render(16384, 0);
+        h[k] = band_db(x, 16384, 16 * 261.63) - band_db(x, 16384, 261.63);
+        free(x);
+    }
+    printf("filter LP 24 at 1 kHz: 16th harmonic (2 octaves up) %.1f dB against the fundamental (unfiltered %.1f dB)\n", h[1], h[0]);
+    CHECK(h[1] < h[0] - 40, "LP 24 cut only %.1f dB", h[0] - h[1]);
+    int bad = 0; double pk = 0;
+    for (int t = 1; t < WW_NFILT; t++) {
+        ww_init(&E, SR);
+        ww_set_param(&E, WW_P_FTYPE, t); ww_set_param(&E, WW_P_RES, 1); ww_set_param(&E, WW_P_FDRIVE, 1);
+        ww_set_param(&E, WW_P_M1S, 1); ww_set_param(&E, WW_P_M1D, 3); ww_set_param(&E, WW_P_M1A, 1); ww_set_param(&E, WW_P_L1RATE, 7);
+        ww_set_param(&E, WW_P_CUT, 800); settle();
+        ww_note_on(&E, 48, 1); ww_note_on(&E, 55, 1);
+        float *x = render(22050, 0);
+        for (int i = 0; i < 22050; i++) { if (!isfinite(x[i])) bad++; if (fabs(x[i]) > pk) pk = fabs(x[i]); }
+        free(x);
+    }
+    printf("filter: all %d models at full resonance and drive with a fast LFO on cutoff: peak %.2f, bad samples %d\n", WW_NFILT - 1, pk, bad);
+    CHECK(bad == 0 && pk < 1.0, "filters: %d bad samples, peak %.2f", bad, pk);
+}
+
+/* ---- warps: aliasing on a saw at note 72, and nothing breaks */
+static void test_warps(void)
+{
+    static const char *names[6] = {"none", "bend", "PWM", "sync", "fold", "clip"};
+    /* limits: the plugin's Normal quality with the same table, note and amount, measured by tools/plugin_warp_alias.py
+     * (bend -25.7, sync -12.6, fold -27.2, clip -34.4 dB; the plugin has no PWM warp); ours must be at least 3 dB cleaner */
+    static const float lim[6] = {0, -28.7f, -60.f, -15.6f, -30.2f, -37.4f};
+    printf("warps at amount 0.6 (aliasing, Sine to Saw at the saw end, note 72; limit = the plugin's Normal quality minus 3 dB):\n");
+    for (int wv = 1; wv < 6; wv++) {
+        ww_init(&E, SR);
+        ww_set_param(&E, WW_P_TABLE, find_table("Sine to Saw")); ww_set_param(&E, WW_P_POS, 1); ww_set_param(&E, WW_P_RND, 0);
+        ww_set_param(&E, WW_P_SUS, 1); ww_set_param(&E, WW_P_WARP, wv); ww_set_param(&E, WW_P_WAMT, 0.6f);
+        settle(); ww_note_on(&E, 72, 1);
+        const int n = AN + 4096; float *x = render(n, 0);
+        int bad = 0; for (int i = 0; i < n; i++) if (!isfinite(x[i])) bad++;
+        const double db = alias_db(x, n, 440.0 * pow(2, 3 / 12.0));
+        printf("  %-5s %6.1f dB (limit %.1f)\n", names[wv], db, lim[wv]);
+        CHECK(bad == 0 && db < lim[wv], "warp %s: aliasing %.1f dB, %d bad", names[wv], db, bad);
+        free(x);
+    }
+}
+
+/* ---- arp: 1/16 at 120 BPM is a note every 125 ms */
+static void test_arp(void)
+{
+    ww_init(&E, SR);
+    ww_set_param(&E, WW_P_ARP, 1); ww_set_param(&E, WW_P_TEMPO, 120); ww_set_param(&E, WW_P_ARPDIV, 2);
+    ww_set_param(&E, WW_P_ATK, 0.5f); ww_set_param(&E, WW_P_DEC, 30); ww_set_param(&E, WW_P_SUS, 0); ww_set_param(&E, WW_P_REL, 5);
+    ww_set_param(&E, WW_P_RND, 0); settle();
+    ww_note_on(&E, 60, 1); ww_note_on(&E, 64, 1); ww_note_on(&E, 67, 1);
+    const int n = (int)(SR * 2); float *x = render(n, 0);
+    int onsets = 0, last = -100000; double first = -1, gaps = 0;
+    for (int i = 64; i < n; i++) {
+        double e0 = 0, e1 = 0; for (int k = 0; k < 32; k++) { e0 += fabs(x[i - 64 + k]); e1 += fabs(x[i - 32 + k]); }
+        if (e1 > 0.2 && e1 > 4 * e0 && i - last > 2000) { if (first < 0) first = i; else gaps += i - last; if (onsets) {} onsets++; last = i; }
+    }
+    const double step_ms = onsets > 1 ? gaps / (onsets - 1) * 1000 / SR : 0;
+    printf("arp: %d notes in 2 s at 1/16 and 120 BPM, %.1f ms apart (125 expected)\n", onsets, step_ms);
+    CHECK(onsets >= 15 && onsets <= 17 && fabs(step_ms - 125) < 3, "arp: %d notes, %.1f ms", onsets, step_ms);
+    free(x);
+}
+
+/* ---- delay: 1/4 at 120 BPM echoes 500 ms after the note */
+static void test_delay(void)
+{
+    ww_init(&E, SR);
+    ww_set_param(&E, WW_P_DLMIX, 1); ww_set_param(&E, WW_P_DLFB, 0); ww_set_param(&E, WW_P_DLDIV, 8); ww_set_param(&E, WW_P_TEMPO, 120);
+    ww_set_param(&E, WW_P_DLPING, 0);
+    ww_set_param(&E, WW_P_ATK, 0.5f); ww_set_param(&E, WW_P_DEC, 10); ww_set_param(&E, WW_P_SUS, 0); ww_set_param(&E, WW_P_REL, 2);
+    settle(); ww_note_on(&E, 60, 1);
+    const int n = (int)(SR * 0.8); float *x = render(n, 0);
+    int echo = -1; for (int i = (int)(SR * 0.2); i < n; i++) if (fabs(x[i]) > 0.01) { echo = i; break; }
+    const double ms = echo * 1000.0 / SR;
+    printf("delay: echo at %.1f ms (500 expected; the limiter adds %.1f ms to both)\n", ms, WW_LIM_LA * 1000.0 / SR);
+    CHECK(echo > 0 && fabs(ms - 500 - WW_LIM_LA * 1000.0 / SR) < 3, "delay echo at %.1f ms", ms);
+    free(x);
+}
+
+/* ---- every FX on, loud chord, master +12 dB: never over the ceiling, never NaN */
+static void test_fx_safe(void)
+{
+    ww_init(&E, SR);
+    const struct { int id; float v; } set[] = {
+        {WW_P_UNI, 8}, {WW_P_UMODE, 1}, {WW_P_LOWCUT, 40}, {WW_P_EQLO, 6}, {WW_P_EQMID, 6}, {WW_P_EQHI, 6}, {WW_P_DRV, 1}, {WW_P_CHMIX, 1},
+        {WW_P_DLMIX, 1}, {WW_P_DLFB, 0.95f}, {WW_P_RVMIX, 1}, {WW_P_RVSIZE, 1}, {WW_P_DSAMT, 1}, {WW_P_OPTO, 1}, {WW_P_OTT, 1},
+        {WW_P_MB, 1}, {WW_P_MBIN, 12}, {WW_P_MONOB, 150}, {WW_P_WIDTH, 2}, {WW_P_CLIP, 1}, {WW_P_MASTER, 12}, {WW_P_CEIL, -1}};
+    for (unsigned k = 0; k < sizeof set / sizeof set[0]; k++) ww_set_param(&E, set[k].id, set[k].v);
+    settle();
+    for (int k = 0; k < 6; k++) ww_note_on(&E, 36 + k * 5, 1);
+    const int n = (int)(SR * 4); float *r = malloc(sizeof(float) * n), *l = render(n, r);
+    double pk = 0; int bad = 0;
+    for (int i = 0; i < n; i++) { if (!isfinite(l[i]) || !isfinite(r[i])) bad++; if (fabs(l[i]) > pk) pk = fabs(l[i]); if (fabs(r[i]) > pk) pk = fabs(r[i]); }
+    printf("all FX, 6 notes x 8 unison, master +12 dB: peak %.4f (ceiling %.4f), bad samples %d\n", pk, pow(10, -1 / 20.0), bad);
+    CHECK(bad == 0 && pk <= pow(10, -1 / 20.0) + 1e-4, "FX safety: peak %.4f, %d bad", pk, bad);
+    free(l); free(r);
+    /* the same with the tail: everything dies away */
+    for (int k = 0; k < 6; k++) ww_note_off(&E, 36 + k * 5);
+    ww_set_param(&E, WW_P_DLFB, 0.3f);
+    l = render((int)(SR * 12), 0); double tail = 0;
+    for (int i = (int)(SR * 11); i < (int)(SR * 12); i++) if (fabs(l[i]) > tail) tail = fabs(l[i]);
+    printf("  12 s after the notes end: peak %.1e\n", tail);
+    CHECK(tail < 2e-3, "FX tail still %.1e after 12 s", tail);
+    free(l);
+}
+
+static void test_ram(void)
+{
+    const unsigned eng = (unsigned)sizeof(ww_engine_t), fx = ww_fx_ram_bytes(), tab = (unsigned)sizeof ww_ram;
+    printf("RAM: built table %u, FX %u, engine %u: %u bytes (%.0f KiB); the FM-1 app has about 432 KiB\n", tab, fx, eng, tab + fx + eng, (tab + fx + eng) / 1024.0);
+    CHECK(tab + fx + eng < 420u * 1024u, "RAM %u bytes", tab + fx + eng);
+}
+
+static void test_speed_all(void)
+{
+    ww_init(&E, SR);
+    ww_set_param(&E, WW_P_UNI, 8); ww_set_param(&E, WW_P_UMODE, 1); ww_set_param(&E, WW_P_FTYPE, 2); ww_set_param(&E, WW_P_FDRIVE, .5f);
+    ww_set_param(&E, WW_P_CHMIX, .3f); ww_set_param(&E, WW_P_DLMIX, .2f); ww_set_param(&E, WW_P_RVMIX, .2f); ww_set_param(&E, WW_P_DSAMT, .5f);
+    ww_set_param(&E, WW_P_OPTO, 1); ww_set_param(&E, WW_P_OTT, .3f); ww_set_param(&E, WW_P_MB, 1); ww_set_param(&E, WW_P_DRV, .3f); ww_set_param(&E, WW_P_CLIP, .5f);
+    settle();
+    for (int i = 0; i < 8; i++) ww_note_on(&E, 48 + i * 3, 1);
+    float L[WW_BLOCK], R[WW_BLOCK];
+    const int blocks = 44100 * 4 / WW_BLOCK;
+    clock_t c0 = clock();
+    for (int i = 0; i < blocks; i++) ww_render_f(&E, L, R, WW_BLOCK);
+    const double s = (double)(clock() - c0) / CLOCKS_PER_SEC;
+    printf("host speed, everything on (8 notes x 8 unison, filter, all FX): %.1f%% of real time\n", 100 * s / 4);
+}
 /* ---- level and release: a held note's peak, and silence after its release */
 static void test_level(void)
 {
@@ -234,7 +378,14 @@ int main(int argc, char **argv)
     test_alias();
     test_clicks();
     test_table_change();
+    test_filter();
+    test_warps();
+    test_arp();
+    test_delay();
+    test_fx_safe();
+    test_ram();
     test_speed();
+    test_speed_all();
     printf(fails ? "%d FAILED\n" : "all passed\n", fails);
     return fails ? 1 : 0;
 }

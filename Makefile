@@ -11,7 +11,7 @@ CC ?= cc
 CFLAGS ?= -O2 -std=c99 -Wall -Wextra -Wno-unused-parameter
 
 GEN = build/gen/ww_tables_gen.c
-SRC = engine/ww_engine.c engine/ww_build.c $(GEN)
+SRC = engine/ww_engine.c engine/ww_build.c engine/ww_filter.c engine/ww_fx.c $(GEN)
 
 all: build/host_test
 

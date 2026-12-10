@@ -47,4 +47,19 @@ static inline float ww_sin_q(float x)
 }
 static inline float ww_cos_q(float x) { return ww_sin_q(1.5707963268f - x); }
 
+/* sin and cos of any angle, within 1e-6 */
+static inline float ww_sinf(float x)
+{
+    const float tp = 6.283185307f;
+    x -= tp * (float)(int32_t)(x / tp);
+    if (x < 0) x += tp;
+    if (x <= 1.5707963f) return ww_sin_q(x);
+    if (x <= 3.1415927f) return ww_sin_q(3.1415927f - x);
+    if (x <= 4.712389f) return -ww_sin_q(x - 3.1415927f);
+    return -ww_sin_q(6.283185307f - x);
+}
+static inline float ww_cosf(float x) { return ww_sinf(x + 1.5707963f); }
+static inline float ww_db(float db) { return ww_exp2(db * 0.16609640474f); }          /* dB to gain */
+static inline float ww_todb(float g) { return 6.0205999f * ww_log2(g > 1e-9f ? g : 1e-9f); }
+
 #endif

@@ -2,21 +2,24 @@
 /* WhiskerWave FM1 engine. See ww_engine.h. Ported from the WhiskerWave plugin (SpeakingColors/Whiskerwave-vst):
  * the unison laws and the envelope from src/Voice.h and src/Mod.h, the table read from src/Voice.h tableRead
  * (frame crossfade, the level picked from the top frequency); 4-point Hermite where the plugin reads linearly
- * from 2048-sample frames (ours are shorter). */
+ * from 2048-sample frames (ours are shorter). Warps, LFOs, matrix and arp are our own, sized for the FM-1. */
 #include "ww_engine.h"
 #include "ww_math.h"
 #include "ww_tables.h"
+#include "ww_fx.h"
 
-#define Q15 32768
-#define Q30 (1 << 30)
-
-static const float DEF[WW_NPARAMS] = {
-    [WW_P_TABLE] = 0, [WW_P_POS] = 0, [WW_P_OCT] = 0, [WW_P_SEMI] = 0, [WW_P_FINE] = 0,
-    [WW_P_LEVEL] = 0.75f, [WW_P_RND] = 1, [WW_P_UNI] = 1, [WW_P_UDET] = 0.25f, [WW_P_UMODE] = 0,
-    [WW_P_UBLEND] = 0.5f, [WW_P_USPREAD] = 0.7f,
-    [WW_P_ATK] = 2, [WW_P_HOLD] = 0, [WW_P_DEC] = 400, [WW_P_SUS] = 0.7f, [WW_P_REL] = 180,
-    [WW_P_ACURVE] = 0, [WW_P_CURVE] = -0.4f, [WW_P_VELSENS] = 0, [WW_P_POLY] = WW_MAX_VOICES, [WW_P_MASTER] = -6,
+const ww_param_info_t ww_param_info[WW_NPARAMS] = {
+#define WW_X(id, name, lo, hi, def, step, glide) {#id, name, (float)(lo), (float)(hi), (float)(def), (float)(step), glide},
+    WW_PARAM_LIST(WW_X)
+#undef WW_X
 };
+const float ww_div_beats[WW_NDIV] = {0.125f, 1.f / 6, 0.25f, 1.f / 3, 0.375f, 0.5f, 2.f / 3, 0.75f, 1.f, 1.5f, 2.f, 4.f, 8.f};
+const char *const ww_div_names[WW_NDIV] = {"1/32", "1/16T", "1/16", "1/8T", "1/16D", "1/8", "1/4T", "1/8D", "1/4", "1/4D", "1/2", "1 bar", "2 bars"};
+
+/* the arp's 24 rhythms: 16 steps, bit i = step i plays (our own patterns) */
+static const uint16_t ARP_RHY[24] = {
+    0xFFFF, 0x5555, 0x7777, 0xEEEE, 0xDDDD, 0xBBBB, 0x6DB6, 0xB6DB, 0x5B5B, 0xEDED, 0x7575, 0xD7D7,
+    0x3333, 0xCCCC, 0x9999, 0x1111, 0x8F8F, 0xF0F0, 0x0F0F, 0x7E7E, 0xAD5A, 0x56B5, 0xF77F, 0x5F5F};
 
 /* the plugin's JP Super stack (src/Voice.h JPOFF, JPC, jpCen, jpSide) */
 static const float JPOFF[6] = {-0.11002313f, -0.06288439f, -0.01952356f, 0.01991221f, 0.06216538f, 0.10745242f};
@@ -27,9 +30,20 @@ static float jp_curve(float x) { double y = 0; for (int i = 0; i < 12; i++) y = 
 static float jp_cen(float m) { return -0.55366f * m + 0.99785f; }
 static float jp_side(float m) { return -0.73764f * m * m + 1.2841f * m + 0.044372f; }
 
-static uint32_t rnd32(ww_engine_t *e) { uint32_t x = e->rng; x ^= x << 13; x ^= x >> 17; x ^= x << 5; return e->rng = x; }
+static uint32_t rnd32(uint32_t *s) { uint32_t x = *s; x ^= x << 13; x ^= x >> 17; x ^= x << 5; return *s = x; }
+static float rnd_bi(uint32_t *s) { return (float)(rnd32(s) >> 8) * (2.f / 16777216.f) - 1.f; }
 
-/* ------------------------------------------------------------------ glides (knob smoothing) */
+int ww_param_by_key(const char *key)
+{
+    for (int i = 0; i < WW_NPARAMS; i++) {
+        const char *a = ww_param_info[i].key, *b = key;
+        while (*a && *a == *b) { a++; b++; }
+        if (!*a && !*b) return i;
+    }
+    return -1;
+}
+
+/* ------------------------------------------------------------------ glides */
 static void glide_set(ww_glide_t *g, float v, float blocks)
 {
     g->target = v;
@@ -38,19 +52,21 @@ static void glide_set(ww_glide_t *g, float v, float blocks)
     g->step = (v - g->cur) / (float)g->left;
 }
 static void glide_jump(ww_glide_t *g, float v) { g->cur = g->target = v; g->step = 0; g->left = 0; }
-static float glide_tick(ww_glide_t *g)                     /* once a block: the value at the block's end */
+static float glide_tick(ww_glide_t *g)
 {
     if (g->left > 0) { g->cur += g->step; if (--g->left == 0) g->cur = g->target; }
     return g->cur;
 }
+#define P(id) (e->p[WW_P_##id])
+#define G(id) (e->gl[WW_P_##id].cur)
 
-/* ------------------------------------------------------------------ envelope (the plugin's digital ADSR, Env.tick) */
+/* ------------------------------------------------------------------ envelopes (the plugin's digital ADSR, Env.tick) */
 static float curve_g(float x, float k)
 {
     if (k > -1e-3f && k < 1e-3f) return x;
     return (1.f - ww_exp(-k * x)) / (1.f - ww_exp(-k));
 }
-static void env_on(ww_env_t *v) { v->a0 = v->st == 0 ? 0.f : v->v; v->st = 1; v->x = 0; }   /* restart from where it is */
+static void env_on(ww_env_t *v) { v->a0 = v->st == 0 ? 0.f : v->v; v->st = 1; v->x = 0; }
 static void env_off(ww_env_t *v) { if (v->st != 0 && v->st != 5) { v->st = 5; v->x = 0; v->v0 = v->v; } }
 static float env_tick(ww_env_t *v, float dt, float a, float h, float d, float s, float r, float ca, float c)
 {
@@ -65,19 +81,62 @@ static float env_tick(ww_env_t *v, float dt, float a, float h, float d, float s,
     return v->v;
 }
 
+/* ------------------------------------------------------------------ LFOs */
+static float sin_turn(float p)          /* sin(2 pi p), p in 0..1 */
+{
+    const float x = p * 4.f;
+    if (x < 1) return ww_sin_q(x * 1.5707963f);
+    if (x < 2) return ww_sin_q((2 - x) * 1.5707963f);
+    if (x < 3) return -ww_sin_q((x - 2) * 1.5707963f);
+    return -ww_sin_q((4 - x) * 1.5707963f);
+}
+static float lfo_tick(ww_lfo_t *l, float rate, int shape, float dt, float fade_ms)
+{
+    l->ph += rate * dt;
+    if (l->ph >= 1) { l->ph -= (float)(int)l->ph; l->a = l->b; l->b = rnd_bi(&l->seed); }
+    const float p = l->ph;
+    float v;
+    switch (shape) {
+    case 0: v = sin_turn(p); break;
+    case 1: v = p < .5f ? 4 * p - 1 : 3 - 4 * p; break;
+    case 2: v = 2 * p - 1; break;
+    case 3: v = 1 - 2 * p; break;
+    case 4: v = p < .5f ? 1.f : -1.f; break;
+    case 5: v = l->a; break;
+    default: { const float t = (1 - sin_turn(p * .5f + .25f)) * .5f; v = l->a * (1 - t) + l->b * t; }
+    }
+    if (fade_ms > 0) { l->fade += dt * 1000.f / fade_ms; if (l->fade > 1) l->fade = 1; v *= l->fade; }
+    return l->out = v;
+}
+static float lfo_rate(const ww_engine_t *e, int which)
+{
+    const int sync = (int)(which ? P(L2SYNC) : P(L1SYNC));
+    if (sync <= 0) return which ? P(L2RATE) : P(L1RATE);
+    return P(TEMPO) / 60.f / ww_div_beats[sync - 1];
+}
+
 /* ------------------------------------------------------------------ setup */
+void ww_reset_params(ww_engine_t *e)
+{
+    for (int i = 0; i < WW_NPARAMS; i++) { e->p[i] = ww_param_info[i].def; glide_jump(&e->gl[i], e->p[i]); }
+    e->table_want = 0;
+}
+
 void ww_init(ww_engine_t *e, float sr)
 {
     uint8_t *b = (uint8_t *)e;
     for (unsigned i = 0; i < sizeof *e; i++) b[i] = 0;
     e->sr = sr;
     e->rng = 0x9E3779B9u;
-    for (int i = 0; i < WW_NPARAMS; i++) e->p[i] = DEF[i];
-    glide_jump(&e->pos, DEF[WW_P_POS]); glide_jump(&e->lvl, DEF[WW_P_LEVEL]); glide_jump(&e->udet, DEF[WW_P_UDET]);
-    glide_jump(&e->ublend, DEF[WW_P_UBLEND]); glide_jump(&e->uspread, DEF[WW_P_USPREAD]);
-    e->pos_prev = DEF[WW_P_POS];
+    e->arp.rng = 0x1234567u;
+    e->glfo[0].seed = 0xABCDEFu; e->glfo[1].seed = 0x13579BDu;
+    ww_reset_params(e);
+    for (int i = 0; i < WW_SLOTS; i++) { ww_filter_reset(&e->v[i].filt); e->v[i].lfo[0].seed = 0x51ED27u + i; e->v[i].lfo[1].seed = 0x2468ACEu + i; }
     ww_table_build(0);
-    e->table_have = e->table_want = 0; e->tgain = 32767;
+    e->table_have = e->table_want = 0; e->tgain = 1;
+    e->fx = ww_fx_instance();
+    ww_fx_init(e->fx, sr);
+    e->last_pitch = -1;
 }
 
 void ww_service(ww_engine_t *e)
@@ -92,56 +151,39 @@ void ww_service(ww_engine_t *e)
 void ww_set_param(ww_engine_t *e, int id, float v)
 {
     if (id < 0 || id >= WW_NPARAMS) return;
-    const float blocks = WW_GLIDE_MS * 0.001f * e->sr / WW_BLOCK;
-    switch (id) {
-    case WW_P_TABLE: { int t = (int)v; if (t < 0) t = 0; if (t >= ww_num_tables) t = ww_num_tables - 1; v = (float)t; e->table_want = t; break; }
-    case WW_P_POS: v = ww_clampf(v, 0, 1); glide_set(&e->pos, v, blocks); break;
-    case WW_P_LEVEL: v = ww_clampf(v, 0, 1); glide_set(&e->lvl, v, blocks); break;
-    case WW_P_UDET: v = ww_clampf(v, 0, 1); glide_set(&e->udet, v, blocks); break;
-    case WW_P_UBLEND: v = ww_clampf(v, 0, 1); glide_set(&e->ublend, v, blocks); break;
-    case WW_P_USPREAD: v = ww_clampf(v, 0, 1); glide_set(&e->uspread, v, blocks); break;
-    case WW_P_UNI: v = ww_clampf((float)(int)v, 1, WW_MAX_UNI); break;
-    case WW_P_POLY: v = ww_clampf((float)(int)v, 1, WW_MAX_VOICES); break;
-    case WW_P_ATK: v = ww_clampf(v, 0.5f, 10000); break;
-    case WW_P_DEC: v = ww_clampf(v, 1, 10000); break;
-    case WW_P_REL: v = ww_clampf(v, 1, 15000); break;
-    case WW_P_HOLD: v = ww_clampf(v, 0, 2000); break;
-    default: break;
+    const ww_param_info_t *pi = &ww_param_info[id];
+    if (v < pi->lo) v = pi->lo;
+    if (v > pi->hi) v = pi->hi;
+    if (pi->step >= 1) v = (float)(int)(v + (v >= 0 ? 0.5f : -0.5f));
+    if (id == WW_P_TABLE) { if (v > ww_num_tables - 1) v = (float)(ww_num_tables - 1); e->table_want = (int)v; }
+    if (id == WW_P_ARP && v < 0.5f && e->p[id] >= 0.5f) {   /* arp off: let go of its notes */
+        if (e->arp.gate_open) ww_note_off(e, e->arp.note);
+        e->arp.gate_open = 0; e->arp.nheld = 0;
     }
     e->p[id] = v;
+    if (pi->glide) glide_set(&e->gl[id], v, WW_GLIDE_MS * 0.001f * e->sr / WW_BLOCK);
+    else glide_jump(&e->gl[id], v);
 }
 float ww_get_param(const ww_engine_t *e, int id) { return (id >= 0 && id < WW_NPARAMS) ? e->p[id] : 0.f; }
-void ww_bend(ww_engine_t *e, float st) { e->bend = st; }
-
-/* the tables' scale back to the plugin's 1.0, the plugin's 0.5 oscillator amp, the master in dB */
-static float out_gain(const ww_engine_t *e) { return ww_wt_peak * 0.5f * ww_exp2(e->p[WW_P_MASTER] * (1.f / 6.0206f)); }
-static int32_t amp_q29(float amp) { return (int32_t)(ww_clampf(amp, 0, 1.99f) * (float)(Q30 / 2)); }
+static void wheel_set(ww_engine_t *e, ww_glide_t *g, float v) { glide_set(g, v, WW_WHEEL_MS * 0.001f * e->sr / WW_BLOCK); }
+void ww_bend(ww_engine_t *e, float a) { wheel_set(e, &e->bend, ww_clampf(a, -1, 1)); }
+void ww_mod_wheel(ww_engine_t *e, float a) { wheel_set(e, &e->wheel, ww_clampf(a, 0, 1)); }
+void ww_pressure(ww_engine_t *e, float a) { wheel_set(e, &e->pressure, ww_clampf(a, 0, 1)); }
 
 /* ------------------------------------------------------------------ voices */
 static void voice_fade(ww_engine_t *e, ww_voice_t *v)
 {
-    const float n = WW_FADE_MS * 0.001f * e->sr;
     v->state = 2;
-    v->fade_q = Q30;
-    v->fade_dq = -(int32_t)((float)Q30 / n) - 1;
+    v->fade_step = 1.f / (WW_FADE_MS * 0.001f * e->sr);
 }
-
-static int playing(const ww_engine_t *e)
-{
-    int n = 0;
-    for (int i = 0; i < WW_SLOTS; i++) n += e->v[i].state == 1;
-    return n;
-}
+static int playing(const ww_engine_t *e) { int n = 0; for (int i = 0; i < WW_SLOTS; i++) n += e->v[i].state == 1; return n; }
 int ww_active_voices(const ww_engine_t *e) { int n = 0; for (int i = 0; i < WW_SLOTS; i++) n += e->v[i].state != 0; return n; }
 
-void ww_note_on(ww_engine_t *e, int note, float vel)
+static float note_pitch(const ww_engine_t *e, int note) { return (float)note + P(OCT) * 12 + P(SEMI) + P(FINE) * .01f; }
+
+static ww_voice_t *voice_start(ww_engine_t *e, int note, float vel, float start)
 {
-    float start = 0;                                   /* a repeated note: the new voice starts where the old one is */
-    for (int i = 0; i < WW_SLOTS; i++) {
-        ww_voice_t *v = &e->v[i];
-        if (v->state == 1 && v->note == note) { start = v->env.v; voice_fade(e, v); }
-    }
-    while (playing(e) >= (int)e->p[WW_P_POLY]) {       /* steal: released voices first, then the oldest */
+    while (playing(e) >= (int)P(POLY)) {               /* steal: released voices first, then the oldest */
         ww_voice_t *old = 0;
         for (int i = 0; i < WW_SLOTS; i++) {
             ww_voice_t *v = &e->v[i];
@@ -153,36 +195,183 @@ void ww_note_on(ww_engine_t *e, int note, float vel)
     }
     ww_voice_t *v = 0;
     for (int i = 0; i < WW_SLOTS && !v; i++) if (e->v[i].state == 0) v = &e->v[i];
-    if (!v) {                                          /* every slot busy fading: take the quietest fade */
-        for (int i = 0; i < WW_SLOTS; i++) if (e->v[i].state == 2 && (!v || e->v[i].fade_q < v->fade_q)) v = &e->v[i];
-        if (!v) return;
+    if (!v) {                                           /* every slot busy fading: take the quietest fade */
+        for (int i = 0; i < WW_SLOTS; i++) if (e->v[i].state == 2 && (!v || e->v[i].fade < v->fade)) v = &e->v[i];
+        if (!v) return 0;
     }
-    v->state = 1; v->note = note; v->gate = 1; v->vel = vel; v->age = ++e->clock;
-    v->env.st = 0; v->env.v = start; v->env.x = 0;
-    env_on(&v->env);
-    if (start > 0) { v->env.a0 = start; }
-    const float vs = e->p[WW_P_VELSENS];
-    v->env_q = amp_q29(start * ((1 - vs) + vs * vel) * e->lvl.cur * out_gain(e));
-    v->env_dq = 0; v->fade_q = Q30; v->fade_dq = 0;
+    v->state = 1; v->note = note; v->gate = 1; v->vel = vel; v->age = ++e->clock; v->rnd = rnd_bi(&e->rng);
+    v->env.st = 0; v->env.v = start; env_on(&v->env); v->env.a0 = start;
+    v->env2.st = 0; v->env2.v = 0; env_on(&v->env2);
+    { const float vs = P(VELSENS); v->amp = start * ((1 - vs) + vs * vel); }   /* the gain starts where the old note was */
+    v->fade = 1; v->fade_step = 0;
+    v->pitch_to = note_pitch(e, note);
+    v->pitch = (P(GLIDE) > 0 && e->last_pitch >= 0) ? e->last_pitch : v->pitch_to;
+    e->last_pitch = v->pitch_to;
+    v->pos = ww_clampf(G(POS), 0, 1);
     v->hp_z[0] = v->hp_z[1] = v->hp_z[2] = v->hp_z[3] = 0;
-    const float rnd = e->p[WW_P_RND];
-    for (int u = 0; u < WW_MAX_UNI; u++) v->ph[u] = (uint32_t)((float)(rnd32(e) >> 8) * rnd) << 8;
+    ww_filter_reset(&v->filt);
+    const float rnd = P(RND);
+    for (int u = 0; u < WW_MAX_UNI; u++) {
+        v->ph[u] = (uint32_t)((float)(rnd32(&e->rng) >> 8) * rnd) << 8;
+        v->sph[u] = 0; v->wx[u] = 0; v->pend[u] = 0;
+    }
+    v->subph = 0;
+    for (int k = 0; k < 2; k++) {
+        const int retrig = (int)(k ? P(L2RETRIG) : P(L1RETRIG));
+        if (retrig) { v->lfo[k].ph = 0; v->lfo[k].fade = 0; v->lfo[k].a = rnd_bi(&v->lfo[k].seed); v->lfo[k].b = rnd_bi(&v->lfo[k].seed); }
+    }
+    return v;
+}
+
+static ww_voice_t *mono_voice(ww_engine_t *e)
+{
+    ww_voice_t *best = 0;
+    for (int i = 0; i < WW_SLOTS; i++) if (e->v[i].state == 1 && (!best || e->v[i].age > best->age)) best = &e->v[i];
+    return best;
+}
+
+static void play_on(ww_engine_t *e, int note, float vel)
+{
+    const int mode = (int)P(VMODE);
+    if (mode > 0) {                                     /* mono or legato: one voice, last note wins */
+        ww_voice_t *v = mono_voice(e);
+        if (v) {
+            const int legato = mode == 2 && v->gate;
+            v->note = note; v->vel = vel; v->gate = 1;
+            v->pitch_to = note_pitch(e, note);
+            if (P(GLIDE) <= 0) v->pitch = v->pitch_to;
+            e->last_pitch = v->pitch_to;
+            if (!legato) { env_on(&v->env); env_on(&v->env2); }
+            return;
+        }
+        voice_start(e, note, vel, 0);
+        return;
+    }
+    float start = 0;                                    /* a repeated note: the new voice starts where the old one is */
+    for (int i = 0; i < WW_SLOTS; i++) {
+        ww_voice_t *v = &e->v[i];
+        if (v->state == 1 && v->note == note) { start = v->env.v; voice_fade(e, v); }
+    }
+    voice_start(e, note, vel, start);
+}
+
+static void play_off(ww_engine_t *e, int note)
+{
+    if ((int)P(VMODE) > 0) {
+        ww_voice_t *v = mono_voice(e);
+        if (!v || v->note != note) return;
+        if (e->nmono > 0) {                             /* back to the key still held */
+            const int back = e->mono_stack[e->nmono - 1];
+            v->note = back; v->pitch_to = note_pitch(e, back);
+            if (P(GLIDE) <= 0) v->pitch = v->pitch_to;
+            return;
+        }
+        v->gate = 0; env_off(&v->env); env_off(&v->env2);
+        return;
+    }
+    for (int i = 0; i < WW_SLOTS; i++) {
+        ww_voice_t *v = &e->v[i];
+        if (v->state == 1 && v->note == note && v->gate) { v->gate = 0; env_off(&v->env); env_off(&v->env2); }
+    }
+}
+
+static void list_remove(int *list, int *n, int note)
+{
+    for (int i = 0; i < *n; i++) if (list[i] == note) { for (int j = i; j + 1 < *n; j++) list[j] = list[j + 1]; (*n)--; i--; }
+}
+static void list_add(int *list, int *n, int note) { list_remove(list, n, note); if (*n < 16) list[(*n)++] = note; }
+
+void ww_note_on(ww_engine_t *e, int note, float vel)
+{
+    if (P(ARP) >= .5f) {
+        if (P(ARPLATCH) >= .5f && e->nkeys == 0) e->arp.nheld = 0;   /* latch: a new chord replaces the held one */
+        list_add(e->keys_down, &e->nkeys, note);
+        if (e->arp.nheld == 0) { e->arp.step = 0; e->arp.phase = 1e9f; }   /* start on the next block */
+        list_add(e->arp.held, &e->arp.nheld, note);
+        return;
+    }
+    list_add(e->keys_down, &e->nkeys, note);
+    list_add(e->mono_stack, &e->nmono, note);
+    play_on(e, note, vel);
 }
 
 void ww_note_off(ww_engine_t *e, int note)
 {
-    for (int i = 0; i < WW_SLOTS; i++) {
-        ww_voice_t *v = &e->v[i];
-        if (v->state == 1 && v->note == note && v->gate) { v->gate = 0; env_off(&v->env); }
+    list_remove(e->keys_down, &e->nkeys, note);
+    if (P(ARP) >= .5f) {
+        if (P(ARPLATCH) < .5f) list_remove(e->arp.held, &e->arp.nheld, note);
+        return;
+    }
+    list_remove(e->mono_stack, &e->nmono, note);
+    play_off(e, note);
+}
+void ww_all_off(ww_engine_t *e)
+{
+    for (int i = 0; i < WW_SLOTS; i++) if (e->v[i].state == 1) voice_fade(e, &e->v[i]);
+    e->nmono = e->nkeys = 0; e->arp.nheld = 0; e->arp.gate_open = 0;
+}
+
+/* ------------------------------------------------------------------ arp */
+static int arp_pick(ww_engine_t *e, int *out)        /* the note(s) for this step; returns how many */
+{
+    ww_arp_t *a = &e->arp;
+    int base[16], n = a->nheld;
+    if (n <= 0) return 0;
+    const int ord = (int)P(ARPORD), octs = (int)P(ARPOCT);
+    for (int i = 0; i < n; i++) base[i] = a->held[i];
+    if (ord != 4)                                       /* sorted low to high, except As played */
+        for (int i = 1; i < n; i++) for (int j = i; j > 0 && base[j] < base[j - 1]; j--) { int t = base[j]; base[j] = base[j - 1]; base[j - 1] = t; }
+    int seq[64], m = 0;
+    for (int o = 0; o < octs; o++) for (int i = 0; i < n && m < 64; i++) seq[m++] = base[i] + 12 * o;
+    if (ord == 6) { int k = 0; for (int i = 0; i < m && k < 8; i++) out[k++] = seq[i]; return k; }
+    const int s = a->step;
+    int idx = 0;
+    switch (ord) {
+    case 0: case 4: idx = s % m; break;
+    case 1: idx = m - 1 - s % m; break;
+    case 2: { const int c = m > 1 ? 2 * m - 2 : 1, k = s % c; idx = k < m ? k : c - k; break; }
+    case 3: { const int c = m > 1 ? 2 * m - 2 : 1, k = s % c; idx = m - 1 - (k < m ? k : c - k); break; }
+    case 5: idx = (int)(rnd32(&a->rng) % (uint32_t)m); break;
+    case 7: idx = (s / 2) % m; break;
+    case 8: { const int k = s % m; idx = (k & 1) ? m - 1 - k / 2 : k / 2; break; }
+    case 9: { const int k = s % m, mid = (m - 1) / 2; idx = (k & 1) ? mid + (k + 1) / 2 : mid - k / 2; if (idx < 0) idx = 0; if (idx >= m) idx = m - 1; break; }
+    case 10: { const int k = s % (2 * (m > 1 ? m - 1 : 1)); idx = (k & 1) ? m - 1 : (k / 2) % (m > 1 ? m - 1 : 1); break; }
+    case 11: { const int k = s % (2 * (m > 1 ? m - 1 : 1)); idx = (k & 1) ? 1 + (k / 2) % (m > 1 ? m - 1 : 1) : 0; if (idx >= m) idx = m - 1; break; }
+    }
+    out[0] = seq[idx];
+    return 1;
+}
+
+static int arp_notes[8], arp_nnotes;
+static void arp_block(ww_engine_t *e, float beats)
+{
+    ww_arp_t *a = &e->arp;
+    if (P(ARP) < .5f) return;
+    if (a->nheld == 0) { if (a->gate_open) { for (int i = 0; i < arp_nnotes; i++) play_off(e, arp_notes[i]); a->gate_open = 0; } return; }
+    const float len = ww_div_beats[(int)P(ARPDIV)];
+    const float sw = P(ARPSWING), this_len = len * ((a->step & 1) ? 1 - sw : 1 + sw);
+    a->phase += beats;
+    if (a->gate_open && a->phase >= this_len * P(ARPGATE)) {
+        for (int i = 0; i < arp_nnotes; i++) play_off(e, arp_notes[i]);
+        a->gate_open = 0;
+    }
+    if (a->phase >= this_len) {
+        if (a->phase > 1e8f) a->phase = 0; else a->phase -= this_len;
+        if (a->gate_open) { for (int i = 0; i < arp_nnotes; i++) play_off(e, arp_notes[i]); a->gate_open = 0; }
+        if (ARP_RHY[(int)P(ARPRHY)] & (1u << (a->step & 15))) {
+            arp_nnotes = arp_pick(e, arp_notes);
+            for (int i = 0; i < arp_nnotes; i++) play_on(e, arp_notes[i], .85f);
+            a->gate_open = arp_nnotes > 0; a->note = arp_notes[0];
+        }
+        a->step++;
     }
 }
-void ww_all_off(ww_engine_t *e) { for (int i = 0; i < WW_SLOTS; i++) if (e->v[i].state == 1) voice_fade(e, &e->v[i]); }
 
-/* unison: pitch offsets, gains and pans (the plugin's Voice.h, per voice and per block) */
-static void voice_unison(ww_engine_t *e, ww_voice_t *v, float base, float ud, float ub, float usp)
+/* ------------------------------------------------------------------ unison (the plugin's laws) */
+static void voice_unison(ww_engine_t *e, ww_voice_t *v, float base, float ud, float ub, float usp, float pan, float warpf)
 {
     static const int sm3[8] = {0, -12, 12, 0, 12, -12, 0, 12}, sm4[8] = {0, 7, 12, 0, 7, 12, 0, 7}, sm5[8] = {0, 3, 7, 12, 0, 3, 7, 12};
-    const int nu = (int)e->p[WW_P_UNI], us = (int)e->p[WW_P_UMODE];
+    const int nu = (int)P(UNI), us = (int)P(UMODE);
     const float maxc = ww_pow(ud, 1.6f) * 120.f;
     float gg[WW_MAX_UNI], pl[WW_MAX_UNI], gsum = 0, fmax = 0;
     for (int u = 0; u < nu; u++) {
@@ -205,121 +394,245 @@ static void voice_unison(ww_engine_t *e, ww_voice_t *v, float base, float ud, fl
         if (f > fmax) fmax = f;
         float inc = f / e->sr; if (inc > 0.49f) inc = 0.49f;
         v->inc[u] = (uint32_t)(inc * 4294967296.0f);
+        float sinc = inc * (1.f + 7.f * warpf); if (sinc > 0.49f) sinc = 0.49f;
+        v->sinc[u] = (uint32_t)(sinc * 4294967296.0f);
         gg[u] = gain; gsum += gain * gain;
         const float xp = us == 2 ? (u == 0 || nu < 2 ? 0 : (nu > 2 ? ((u - 1.f) / (nu - 2)) * 2 - 1 : 0)) : xx;
-        pl[u] = ww_clampf(.5f + (ww_clampf(xp * usp, -1, 1) * .5f) * 0.999f, 0, 1);
+        pl[u] = ww_clampf(.5f + (ww_clampf(xp * usp + pan, -1, 1) * .5f) * 0.999f, 0, 1);
     }
     const float nrm = 1.f / (gsum > 0 ? ww_exp2(0.5f * ww_log2(gsum)) : 1.f);
     for (int u = 0; u < nu; u++) {
         const float a = pl[u] * 1.5707963268f;
-        v->gl[u] = (int16_t)(ww_cos_q(a) * gg[u] * nrm * 32767.f);
-        v->gr[u] = (int16_t)(ww_sin_q(a) * gg[u] * nrm * 32767.f);
+        v->gl[u] = ww_cos_q(a) * gg[u] * nrm;
+        v->gr[u] = ww_sin_q(a) * gg[u] * nrm;
     }
     v->nu = nu;
-    /* the table level: the plugin keeps harmonics under Nyquist for the fastest unison voice */
-    const float maxh = e->sr * 0.5f / (fmax > 1 ? fmax : 1);
+    /* the table level: harmonics under Nyquist for the fastest voice, and for the sync slave or the bend's steepest part */
+    const int warp = (int)P(WARP);
+    float speed = 1.f;
+    if (warp == 3) speed = 1.f + 7.f * warpf;
+    else if (warp == 1) { const float m = .5f + .45f * warpf; speed = .5f / (1.f - m); if (speed > 4) speed = 4; }
+    else if (warp == 4 || warp == 5) speed = 1.f + 3.f * warpf;   /* fold and clip make new harmonics: feed them fewer */
+    const float maxh = e->sr * 0.5f / ((fmax > 1 ? fmax : 1) * speed);
     int lev = 0;
     while (lev < WW_NLEV - 1 && (float)(256 >> lev) > maxh) lev++;
     v->level = lev;
 }
 
+/* ------------------------------------------------------------------ the table read */
+static inline float hread(const int16_t *A, const int16_t *B, uint32_t p, int sh, int fsh, int32_t w)
+{
+    const uint32_t ix = p >> sh;
+    const int32_t t = (int32_t)((p >> fsh) & 0x7FFF) >> 2;          /* Q13 */
+    const int16_t *pa = A + ix, *pb = B + ix;
+    const int32_t xm = (pa[-1] + (((pb[-1] - pa[-1]) * w) >> 15)) >> 1;
+    const int32_t x0 = (pa[0] + (((pb[0] - pa[0]) * w) >> 15)) >> 1;
+    const int32_t x1 = (pa[1] + (((pb[1] - pa[1]) * w) >> 15)) >> 1;
+    const int32_t x2 = (pa[2] + (((pb[2] - pa[2]) * w) >> 15)) >> 1;
+    const int32_t c1 = (x1 - xm) >> 1;
+    const int32_t c2 = xm - ((5 * x0) >> 1) + 2 * x1 - (x2 >> 1);
+    const int32_t c3 = ((x2 - xm) >> 1) + ((3 * (x0 - x1)) >> 1);
+    return (float)((x0 + ((((((c3 * t) >> 13) + c2) * t >> 13) + c1) * t >> 13)) << 1);
+}
+/* fold and clip with first-order antiderivative anti-aliasing */
+static float fold_f(float x) { float u = (x + 1) * .25f; u -= (float)(int)u; if (u < 0) u += 1; return 1 - 4 * (u > .5f ? u - .5f : .5f - u); }
+static float fold_F(float x) { float u = (x + 1) * .25f; u -= (float)(int)u; if (u < 0) u += 1; return u < .5f ? 4 * (2 * u * u - u) : 4 * (3 * u - 2 * u * u) - 4; }
+static float clip_f(float x) { return x > 1 ? 1 : x < -1 ? -1 : x; }
+static float clip_F(float x) { const float a = x < 0 ? -x : x; return a <= 1 ? x * x * .5f : a - .5f; }
+static float adaa(float x, float *xp, float (*f)(float), float (*F)(float))
+{
+    const float d = x - *xp;
+    const float y = (d > 1e-4f || d < -1e-4f) ? (F(x) - F(*xp)) / d : f((x + *xp) * .5f);
+    *xp = x;
+    return y;
+}
+
 /* ------------------------------------------------------------------ render */
-void ww_render(ww_engine_t *e, int32_t *outL, int32_t *outR, int n)
+static void render_block(ww_engine_t *e, float *L, float *R)
 {
     const float dt = WW_BLOCK / e->sr;
-    const float og = out_gain(e);
-    for (int s0 = 0; s0 < n; s0 += WW_BLOCK) {
-        int32_t *L = outL + s0, *R = outR + s0;
-        for (int i = 0; i < WW_BLOCK; i++) L[i] = R[i] = 0;
-        /* knob glides: each moves from where it was to where it is at the block's end, per sample */
-        const float pos0 = e->pos_prev, pos1 = glide_tick(&e->pos);
-        const float lvl1 = glide_tick(&e->lvl), ud = glide_tick(&e->udet), ub = glide_tick(&e->ublend), usp = glide_tick(&e->uspread);
-        e->pos_prev = pos1;
-        /* the frame pair (the plugin's f0, f0 + 1) at the block's start and end; the crossfade moves per sample */
+    for (int i = 0; i < WW_BLOCK; i++) L[i] = R[i] = 0;
+    for (int i = 0; i < WW_NPARAMS; i++) if (ww_param_info[i].glide) glide_tick(&e->gl[i]);
+    const float bend = glide_tick(&e->bend), wheel = glide_tick(&e->wheel), press = glide_tick(&e->pressure);
+    arp_block(e, dt * P(TEMPO) / 60.f);
+
+    /* the free-running LFOs */
+    const float r1 = lfo_rate(e, 0), r2 = lfo_rate(e, 1);
+    lfo_tick(&e->glfo[0], r1, (int)P(L1SHAPE), dt, 0);
+    lfo_tick(&e->glfo[1], r2, (int)P(L2SHAPE), dt, 0);
+
+    /* a table change: fade out, wait for ww_service, fade back in */
+    const float tstep = 1.f / (WW_FADE_MS * 0.001f * e->sr);
+    float tg = e->tgain, tdg;
+    if (e->table_want != e->table_have && !e->build_ready) { tdg = -tstep; if (tg <= 0) { tg = 0; e->build_ready = 1; } }
+    else if (e->table_want == e->table_have) tdg = tstep;
+    else tdg = 0;
+
+    const float base_shift = bend * P(BENDR);
+    const int warp = (int)P(WARP), ftype = (int)P(FTYPE);
+    const float glide_ms = P(GLIDE);
+
+    for (int vi = 0; vi < WW_SLOTS; vi++) {
+        ww_voice_t *v = &e->v[vi];
+        if (!v->state) continue;
+        /* envelopes */
+        const float ev = env_tick(&v->env, dt, P(ATK), P(HOLD), P(DEC), P(SUS), P(REL), P(ACURVE), P(CURVE));
+        const float e2 = env_tick(&v->env2, dt, P(E2A), 0, P(E2D), P(E2S), P(E2R), P(ACURVE), P(CURVE));
+        /* modulation sources */
+        float src[9];
+        src[0] = 0;
+        src[1] = P(L1RETRIG) >= .5f ? lfo_tick(&v->lfo[0], r1, (int)P(L1SHAPE), dt, P(L1FADE)) : e->glfo[0].out;
+        src[2] = P(L2RETRIG) >= .5f ? lfo_tick(&v->lfo[1], r2, (int)P(L2SHAPE), dt, P(L2FADE)) : e->glfo[1].out;
+        src[3] = e2; src[4] = v->vel; src[5] = wheel; src[6] = press;
+        src[7] = ((float)v->note - 60.f) / 48.f; src[8] = v->rnd;
+        float d[12] = {0};
+        for (int m = 0; m < WW_NMOD; m++) {
+            const int s = (int)e->p[WW_P_M1S + m * 3], t = (int)e->p[WW_P_M1D + m * 3];
+            if (s > 0 && t > 0) d[t] += src[s] * e->p[WW_P_M1A + m * 3];
+        }
+        /* pitch and glide */
+        if (v->pitch != v->pitch_to) {
+            if (glide_ms <= 0) v->pitch = v->pitch_to;
+            else {
+                const float step = dt * 1000.f / glide_ms * 12.f;      /* an octave in GLIDE ms */
+                if (v->pitch < v->pitch_to) { v->pitch += step; if (v->pitch > v->pitch_to) v->pitch = v->pitch_to; }
+                else { v->pitch -= step; if (v->pitch < v->pitch_to) v->pitch = v->pitch_to; }
+            }
+        }
+        const float pitch = v->pitch + base_shift + d[1] * 24.f;
+        const float warpf = ww_clampf(G(WAMT) + d[8], 0, 1);
+        voice_unison(e, v, pitch, ww_clampf(G(UDET) + d[7], 0, 1), G(UBLEND), G(USPREAD), ww_clampf(d[6], -1, 1), warpf);
+        /* amp at the block's end: envelope, velocity, matrix level; reached sample by sample */
+        const float vs = P(VELSENS);
+        float amp = ev * ((1 - vs) + vs * v->vel) * ww_clampf(1 + d[5], 0, 2);
+        const float amp0 = v->amp, damp = (amp - amp0) / WW_BLOCK;
+        /* filter */
+        if (ftype) {
+            const float oct = P(KTRK) * (pitch - 60.f) / 12.f + P(FENV) * e2 * 8.f + P(FVEL) * (v->vel - 1.f) * 3.f + d[3] * 6.f;
+            ww_filter_set(&v->filt, ftype, G(CUT) * ww_exp2(oct), ww_clampf(G(RES) + d[4], 0, 1), G(FDRIVE), G(FSHAPE), e->sr);
+        }
+        /* the wave position: from the last block's end to this one's, per sample */
+        const float pos1 = ww_clampf(G(POS) + d[2], 0, 1), pos0 = v->pos;
+        v->pos = pos1;
         const float fi0 = pos0 * (WW_FRAMES - 1), fi1 = pos1 * (WW_FRAMES - 1);
         int f1 = (int)fi1; if (f1 > WW_FRAMES - 2) f1 = WW_FRAMES - 2;
         int32_t w1 = (int32_t)((fi1 - f1) * 32767.f), w0 = (int32_t)((fi0 - f1) * 32767.f);
-        if (w0 < 0 || w0 > 32767) w0 = w1;                 /* crossing a frame: the frames are equal there, no jump */
+        if (w0 < 0 || w0 > 32767) w0 = w1;
         const int32_t dw = (w1 - w0) / WW_BLOCK;
         const int16_t *fr0 = ww_ram + (uint32_t)f1 * WW_FRAME_STRIDE, *fr1 = fr0 + WW_FRAME_STRIDE;
-        /* a table change: fade out over WW_FADE_MS, wait for ww_service, fade back in */
-        const int32_t tstep = (int32_t)(32767.f / (WW_FADE_MS * 0.001f * e->sr)) + 1;
-        if (e->table_want != e->table_have && !e->build_ready) { e->tgain_dq = -tstep; if (e->tgain <= 0) { e->tgain = 0; e->build_ready = 1; } }
-        else if (e->table_want == e->table_have) e->tgain_dq = tstep;
-        else e->tgain_dq = 0;
-        const float base_pitch = e->p[WW_P_OCT] * 12 + e->p[WW_P_SEMI] + e->p[WW_P_FINE] * .01f + e->bend;
-        const float vs = e->p[WW_P_VELSENS];
-
-        for (int vi = 0; vi < WW_SLOTS; vi++) {
-            ww_voice_t *v = &e->v[vi];
-            if (!v->state) continue;
-            voice_unison(e, v, v->note + base_pitch, ud, ub, usp);
-            /* amp: the envelope at the block's end, times velocity and level; reached sample by sample */
-            const float ev = env_tick(&v->env, dt, e->p[WW_P_ATK], e->p[WW_P_HOLD], e->p[WW_P_DEC], e->p[WW_P_SUS],
-                                      e->p[WW_P_REL], e->p[WW_P_ACURVE], e->p[WW_P_CURVE]);
-            const int32_t target = amp_q29(ev * ((1 - vs) + vs * v->vel) * lvl1 * og);   /* Q29: headroom to 2 */
-            v->env_dq = (target - v->env_q) / WW_BLOCK;
-            const int lev = v->level, size = ww_lev_size[lev];
-            int bits = 0; while ((1 << bits) < size) bits++;
-            const int sh = 32 - bits, fsh = 17 - bits;           /* index and Q15 fraction from the phase */
-            const int16_t *A = fr0 + ww_lev_off[lev], *B = fr1 + ww_lev_off[lev];
-            const int nu = v->nu;
-            int32_t envq = v->env_q, fadeq = v->fade_q, w = w0;
-            const int fading = v->state == 2;
-            const int jp = (int)e->p[WW_P_UMODE] == 2 && nu > 1;
-            float jg = 0, jdn = 0;
-            if (jp) {                                             /* JP Super's 2-pole high-pass at the note (the plugin's c.jg) */
-                float fh = ww_mtof(v->note + base_pitch); if (fh > .45f * e->sr) fh = .45f * e->sr;
-                const float x = 3.14159265f * fh / e->sr; jg = x + x * x * x / 3 + 2 * x * x * x * x * x / 15;   /* tan, x < 1.42 */
-                jdn = 1.f / (1 + 1.41421356f * jg + jg * jg);
-            }
-            for (int i = 0; i < WW_BLOCK; i++) {
-                int32_t sl = 0, sr = 0;
-                for (int u = 0; u < nu; u++) {
-                    const uint32_t p = v->ph[u] += v->inc[u];
-                    const uint32_t ix = p >> sh;
-                    const int32_t t = (int32_t)((p >> fsh) & 0x7FFF) >> 2;        /* Q13 */
-                    /* the four neighbours, each crossfaded between the keyframes, at half scale (headroom) */
-                    const int16_t *pa = A + ix, *pb = B + ix;
-                    const int32_t xm = (pa[-1] + (((pb[-1] - pa[-1]) * w) >> 15)) >> 1;
-                    const int32_t x0 = (pa[0] + (((pb[0] - pa[0]) * w) >> 15)) >> 1;
-                    const int32_t x1 = (pa[1] + (((pb[1] - pa[1]) * w) >> 15)) >> 1;
-                    const int32_t x2 = (pa[2] + (((pb[2] - pa[2]) * w) >> 15)) >> 1;
-                    /* 4-point Hermite: far fewer image tones than a straight line between two samples */
-                    const int32_t c1 = (x1 - xm) >> 1;
-                    const int32_t c2 = xm - ((5 * x0) >> 1) + 2 * x1 - (x2 >> 1);
-                    const int32_t c3 = ((x2 - xm) >> 1) + ((3 * (x0 - x1)) >> 1);
-                    const int32_t y = (x0 + ((((((c3 * t) >> 13) + c2) * t >> 13) + c1) * t >> 13)) << 1;
-                    sl += (y * v->gl[u]) >> 15;
-                    sr += (y * v->gr[u]) >> 15;
-                }
-                if (jp) {
-                    float *z = v->hp_z;
-                    float hp = ((float)sl - (1.41421356f + jg) * z[0] - z[1]) * jdn, bp = jg * hp + z[0];
-                    z[0] = jg * hp + bp; z[1] += 2 * jg * bp; sl = (int32_t)hp;
-                    hp = ((float)sr - (1.41421356f + jg) * z[2] - z[3]) * jdn; bp = jg * hp + z[2];
-                    z[2] = jg * hp + bp; z[3] += 2 * jg * bp; sr = (int32_t)hp;
-                }
-                envq += v->env_dq;
-                int32_t g = envq >> 16;                          /* Q13 (headroom to 2): keeps every product inside 32 bits */
-                if (fading) { fadeq += v->fade_dq; if (fadeq < 0) fadeq = 0; g = (g * (fadeq >> 16)) >> 14; }
-                L[i] += (sl * g) >> 13;
-                R[i] += (sr * g) >> 13;
-                w += dw;
-            }
-            v->env_q = target;                                   /* exact at the block's end */
-            (void)0;
-            v->fade_q = fadeq;
-            if ((fading && fadeq <= 0) || (v->env.st == 0 && !fading && ev <= 0)) v->state = 0;
+        const int lev = v->level, size = ww_lev_size[lev];
+        int bits = 0; while ((1 << bits) < size) bits++;
+        const int sh = 32 - bits, fsh = 17 - bits;
+        const int16_t *A = fr0 + ww_lev_off[lev], *B = fr1 + ww_lev_off[lev];
+        const int nu = v->nu;
+        /* the oscillator's level in the plugin's units: tables back to 1.0, osc level, the plugin's 0.5 */
+        const float og = ww_wt_peak / 32768.f * G(LEVEL) * .5f;
+        /* sub: a sine an octave down, centre */
+        const float sub = ww_clampf(G(SUB) + d[11], 0, 1) * G(LEVEL) * .5f * .7071f;
+        const uint32_t subinc = (uint32_t)(ww_clampf(ww_mtof(pitch - 12.f) / e->sr, 0, .49f) * 4294967296.0f);
+        const float g = 1.f + 7.f * warpf, mk = 1.f / (1.f + .6f * warpf);
+        const uint32_t pwd = (uint32_t)((0.5f - 0.48f * warpf) * 4294967296.0f);
+        const float bm = .5f + .45f * warpf;
+        const int jp = (int)P(UMODE) == 2 && nu > 1;
+        float jg = 0, jdn = 0;
+        if (jp) {
+            float fh = ww_mtof(pitch); if (fh > .45f * e->sr) fh = .45f * e->sr;
+            const float x = 3.14159265f * fh / e->sr; jg = x + x * x * x / 3 + 2 * x * x * x * x * x / 15;
+            jdn = 1.f / (1 + 1.41421356f * jg + jg * jg);
         }
-        if (e->tgain_dq || e->tgain < 32767) {
-            int32_t g = e->tgain;
-            for (int i = 0; i < WW_BLOCK; i++) {
-                g += e->tgain_dq; if (g < 0) g = 0; if (g > 32767) g = 32767;
-                L[i] = (L[i] >> 2) * g >> 13; R[i] = (R[i] >> 2) * g >> 13;
+        int32_t w = w0;
+        float a = amp0;
+        const int fading = v->state == 2;
+        for (int i = 0; i < WW_BLOCK; i++) {
+            float sl = 0, sr = 0;
+            for (int u = 0; u < nu; u++) {
+                const uint32_t p = v->ph[u] += v->inc[u];
+                float y;
+                switch (warp) {
+                case 1: {                                   /* bend: the wave's middle moves */
+                    const float x = (float)p * 2.3283064e-10f;
+                    const float m = x < bm ? x * (.5f / bm) : .5f + (x - bm) * (.5f / (1 - bm));
+                    y = hread(A, B, (uint32_t)(m * 4294967040.0f), sh, fsh, w);
+                    break; }
+                case 2:                                     /* PWM: the wave minus itself, shifted */
+                    y = (hread(A, B, p, sh, fsh, w) - hread(A, B, p + pwd, sh, fsh, w)) * .5f;
+                    break;
+                case 3: {                                   /* sync: a faster slave restarted by the note, with polyBLEP */
+                    const uint32_t sp_prev = v->sph[u];
+                    if (p < v->inc[u]) {                    /* the master wrapped inside this sample */
+                        const float x = (float)p / (float)v->inc[u];
+                        const float before = hread(A, B, sp_prev + (uint32_t)((1 - x) * (float)v->sinc[u]), sh, fsh, w);
+                        const float after = hread(A, B, 0, sh, fsh, w);
+                        const float h = after - before;
+                        v->sph[u] = (uint32_t)(x * (float)v->sinc[u]);
+                        v->pend[u] += h * .5f * x * x;
+                        y = hread(A, B, v->sph[u], sh, fsh, w) + h * .5f * (2 * x - x * x - 1);
+                    } else {
+                        v->sph[u] += v->sinc[u];
+                        y = hread(A, B, v->sph[u], sh, fsh, w);
+                    }
+                    const float out = v->pend[u];          /* one sample late, so the step before can be fixed */
+                    v->pend[u] = y; y = out;
+                    break; }
+                default: y = hread(A, B, p, sh, fsh, w);
+                }
+                if (warp == 4) y = adaa(y * og * g * 2.f, &v->wx[u], fold_f, fold_F) * mk / (og * 2.f);
+                else if (warp == 5) y = adaa(y * og * g * 2.f, &v->wx[u], clip_f, clip_F) * mk / (og * 2.f);
+                sl += y * v->gl[u];
+                sr += y * v->gr[u];
             }
-            e->tgain = g;
-            if (e->build_ready) for (int i = 0; i < WW_BLOCK; i++) L[i] = R[i] = 0;
+            sl *= og; sr *= og;
+            if (jp) {
+                float *z = v->hp_z;
+                float hp = (sl - (1.41421356f + jg) * z[0] - z[1]) * jdn, bp = jg * hp + z[0];
+                z[0] = jg * hp + bp; z[1] += 2 * jg * bp; sl = hp;
+                hp = (sr - (1.41421356f + jg) * z[2] - z[3]) * jdn; bp = jg * hp + z[2];
+                z[2] = jg * hp + bp; z[3] += 2 * jg * bp; sr = hp;
+            }
+            if (sub > 0) {
+                v->subph += subinc;
+                const float s = sin_turn((float)v->subph * 2.3283064e-10f) * sub;
+                sl += s; sr += s;
+            }
+            if (ftype) ww_filter_proc(&v->filt, &sl, &sr);
+            a += damp;
+            float gn = a;
+            if (fading) { v->fade -= v->fade_step; if (v->fade < 0) v->fade = 0; gn *= v->fade; }
+            L[i] += sl * gn;
+            R[i] += sr * gn;
+            w += dw;
+        }
+        v->amp = amp;
+        if ((fading && v->fade <= 0) || (v->env.st == 0 && !fading && ev <= 0)) v->state = 0;
+    }
+
+    /* the FX chain and the output stage */
+    ww_fx_process(e->fx, e, L, R);
+
+    if (tdg != 0 || tg < 1) {
+        for (int i = 0; i < WW_BLOCK; i++) {
+            tg += tdg; if (tg < 0) tg = 0; if (tg > 1) tg = 1;
+            L[i] *= tg; R[i] *= tg;
+        }
+        if (e->build_ready) for (int i = 0; i < WW_BLOCK; i++) L[i] = R[i] = 0;
+    }
+    e->tgain = tg;
+}
+
+void ww_render_f(ww_engine_t *e, float *outL, float *outR, int n)
+{
+    for (int s = 0; s < n; s += WW_BLOCK) render_block(e, outL + s, outR + s);
+}
+
+void ww_render(ww_engine_t *e, int32_t *outL, int32_t *outR, int n)
+{
+    for (int s = 0; s < n; s += WW_BLOCK) {
+        render_block(e, e->bufL, e->bufR);
+        for (int i = 0; i < WW_BLOCK; i++) {
+            float l = e->bufL[i] * 32768.f, r = e->bufR[i] * 32768.f;
+            l = l > 65535.f ? 65535.f : l < -65535.f ? -65535.f : l;
+            r = r > 65535.f ? 65535.f : r < -65535.f ? -65535.f : r;
+            outL[s + i] = (int32_t)l; outR[s + i] = (int32_t)r;
         }
     }
 }
