@@ -1,0 +1,4 @@
+build/
+plugin/
+*.f32
+__pycache__/

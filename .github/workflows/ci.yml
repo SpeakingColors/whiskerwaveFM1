@@ -1,0 +1,35 @@
+name: engine
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  host:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Plugin tables (SpeakingColors/Whiskerwave-vst)
+        uses: actions/checkout@v4
+        with:
+          repository: SpeakingColors/Whiskerwave-vst
+          path: plugin
+          sparse-checkout: |
+            data/ww_tables.bin
+            src/TableNames.h
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install numpy
+      - name: Build tables and engine
+        run: make PLUGIN=plugin
+      - name: Host tests
+        run: make test PLUGIN=plugin
+      - name: Compare with the plugin
+        run: make compare PLUGIN=plugin | tee build/compare.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: compare
+          path: build/compare.txt
