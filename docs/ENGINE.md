@@ -1,7 +1,8 @@
 # WhiskerWave FM1 engine
 
 Plain C99, no malloc, no libm. Control-rate work (pitch, unison, envelopes, table level) runs once every
-32 samples in float; the audio loop is integer (Q15 samples, 32-bit phases, every product inside 32 bits).
+32 samples in float; the table reads are integer (Q15 samples, 32-bit phases, every product inside 32 bits),
+and the filter and FX run in float.
 Sample rate: the FM-1's 44,117.6 Hz (24 MHz / 544).
 
 ## Wavetables
@@ -50,7 +51,55 @@ Measured (tests/host_test.c): a stolen note bends the wave no more than the same
 (-29.6 against -30.0 dB); a repeated note -42.7 dB; a 1 ms release -42.7 dB; a table change's fade-out
 -56.3 dB. A voice cut dead would be about 0 dB.
 
-## Not yet
+## Filter, modulation, warps, arp
 
-Filter, LFOs and mod matrix, warps, the arp, the FX chain, presets. The device numbers (CPU per voice,
-free RAM) come from the first build on the unit.
+- 15 filter models ported from the plugin: LP 12, LP 24, HP 12, HP 24, BP 12, Notch, Ladder 24, Acid 18,
+  Dirty 12, Mono Ladder, Raw 12, Morph, Vowel, Phaser, DJ. Coefficients move per sample; drive is a 2x
+  oversampled tanh. The comb filters were left out (their delay lines cost RAM the FX need).
+- Envelope 2 (filter and matrix), two LFOs (7 shapes, tempo sync, free or per note, fade-in), a 6-slot
+  matrix: sources LFO 1, LFO 2, Env 2, velocity, mod wheel, pressure, key, random; targets pitch, position,
+  cutoff, resonance, level, pan, detune, warp, LFO 1 rate, LFO 2 rate, sub. The LFO rate targets act on
+  LFOs set to restart per note.
+- Warps: Bend, PWM, Sync (polyBLEP), Fold and Clip (first-order ADAA, fed a lower table level).
+  Aliasing at amount 0.6, note 72, against the plugin's Normal quality with the same table
+  (`tools/plugin_warp_alias.py`): Bend -34.3 (plugin -25.7), Sync -25.4 (-12.6), Fold -35.3 (-27.2),
+  Clip -50.5 (-34.4) dB; PWM -71.8 dB (the plugin has none).
+- Poly, mono and legato with a note stack, glide, bend range.
+- Arp: 12 orders, 24 rhythms of our own, 1 to 4 octaves, gate, swing, latch, 13 divisions. Measured: a 1/16
+  at 120 BPM steps every 125.0 ms.
+
+## FX chain (in this order)
+
+1. Low cut, low shelf, mid peak, high shelf.
+2. Drive: tube, tape or hard, anti-aliased (ADAA), level matched, tone, mix.
+3. Chorus: 1, 2 or 3 voices.
+4. Delay: tempo synced (13 divisions), ping-pong, tone and a 150 Hz high-pass in the feedback, 0.75 s.
+5. Reverb: 8-line feedback delay network, modulated, damped, pre-delay, low cut into it.
+6. Disperser: 16 all-pass stages.
+7. Opto compressor: 3:1, soft knee, two-stage release.
+8. OTT: three bands, upward and downward, optional low band skip.
+9. Multiband compressor and limiter, the Trance Master 2 values (crossovers 113, 1374, 8152 Hz; ratios,
+   attacks, releases and band limiters as in the preset; mix 75 %). The threshold and make-up rule are ours.
+10. Output: mono bass below a set frequency, width, DC blocker, master, loudness clipper (up to +6 dB into a
+    soft clip at the ceiling, ADAA), 1.5 ms look-ahead limiter at the ceiling.
+
+Measured: every FX on, 6 notes x 8 unison, master +12 dB: peak 0.889 against a ceiling of 0.891, no bad
+samples, silent 12 s after the notes end. Delay 1/4 at 120 BPM: echo at 500 ms (plus the limiter's 1.5 ms).
+
+## Presets
+
+34 factory presets (`presets/presets.json`): leads, plucks, basses, keys, pads, arps and FX, built from the
+Studio 87 recipe libraries and the plugin's favourites rebuilt for one oscillator. `make levels` sets each
+MASTER so a typical phrase peaks at -2 dBFS (basses -5.5 dBFS); `make test` checks it.
+
+## Size and speed
+
+RAM: built table 230,080 B, FX 182,772 B, engine 16,824 B: 420 KiB. Felucca shows about 432 KiB usable, so
+the device layer has about 12 KiB; if it needs more, the delay drops to 0.5 s (22 KB) or the table level 0
+to 512 samples (33 KB). Host speed with everything on (8 notes x 8 unison, filter, all FX): 8.4 % of real
+time on a PC. The device numbers (CPU per voice, free RAM) come from the first build on the unit.
+
+## Known
+
+A repeated note's restart now measures -35.3 dB (it was -42.7 dB before the filter and amp changes), still
+well under a note started from silence (-29.7 dB). Worth a look on the unit.

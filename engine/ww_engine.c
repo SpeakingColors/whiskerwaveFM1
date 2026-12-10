@@ -218,7 +218,7 @@ static ww_voice_t *voice_start(ww_engine_t *e, int note, float vel, float start)
     v->subph = 0;
     for (int k = 0; k < 2; k++) {
         const int retrig = (int)(k ? P(L2RETRIG) : P(L1RETRIG));
-        if (retrig) { v->lfo[k].ph = 0; v->lfo[k].fade = 0; v->lfo[k].a = rnd_bi(&v->lfo[k].seed); v->lfo[k].b = rnd_bi(&v->lfo[k].seed); }
+        if (retrig) { v->lfo[k].ph = 0; v->lrate[k] = 0; v->lfo[k].fade = 0; v->lfo[k].a = rnd_bi(&v->lfo[k].seed); v->lfo[k].b = rnd_bi(&v->lfo[k].seed); }
     }
     return v;
 }
@@ -481,8 +481,8 @@ static void render_block(ww_engine_t *e, float *L, float *R)
         /* modulation sources */
         float src[9];
         src[0] = 0;
-        src[1] = P(L1RETRIG) >= .5f ? lfo_tick(&v->lfo[0], r1, (int)P(L1SHAPE), dt, P(L1FADE)) : e->glfo[0].out;
-        src[2] = P(L2RETRIG) >= .5f ? lfo_tick(&v->lfo[1], r2, (int)P(L2SHAPE), dt, P(L2FADE)) : e->glfo[1].out;
+        src[1] = P(L1RETRIG) >= .5f ? lfo_tick(&v->lfo[0], r1 * ww_exp2(3.f * v->lrate[0]), (int)P(L1SHAPE), dt, P(L1FADE)) : e->glfo[0].out;
+        src[2] = P(L2RETRIG) >= .5f ? lfo_tick(&v->lfo[1], r2 * ww_exp2(3.f * v->lrate[1]), (int)P(L2SHAPE), dt, P(L2FADE)) : e->glfo[1].out;
         src[3] = e2; src[4] = v->vel; src[5] = wheel; src[6] = press;
         src[7] = ((float)v->note - 60.f) / 48.f; src[8] = v->rnd;
         float d[12] = {0};
@@ -490,6 +490,8 @@ static void render_block(ww_engine_t *e, float *L, float *R)
             const int s = (int)e->p[WW_P_M1S + m * 3], t = (int)e->p[WW_P_M1D + m * 3];
             if (s > 0 && t > 0) d[t] += src[s] * e->p[WW_P_M1A + m * 3];
         }
+        /* LFO rate targets: +-3 octaves, used next block, on LFOs that restart per note (free LFOs are shared by all notes) */
+        v->lrate[0] = ww_clampf(d[9], -1, 1); v->lrate[1] = ww_clampf(d[10], -1, 1);
         /* pitch and glide */
         if (v->pitch != v->pitch_to) {
             if (glide_ms <= 0) v->pitch = v->pitch_to;

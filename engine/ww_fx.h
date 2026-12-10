@@ -10,7 +10,10 @@
 #include <stdint.h>
 
 struct ww_engine_s;
+#ifndef WW_FX_T_DEFINED
+#define WW_FX_T_DEFINED
 typedef struct ww_fx_s ww_fx_t;
+#endif
 
 #define WW_DELAY_MAX 33088           /* 0.75 s at 44.1 kHz, per channel */
 #define WW_CHORUS_LEN 1024

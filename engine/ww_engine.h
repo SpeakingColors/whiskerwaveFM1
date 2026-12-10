@@ -43,6 +43,7 @@ typedef struct {
     float pitch, pitch_to;           /* the note's pitch in semitones, gliding to pitch_to */
     ww_env_t env, env2;
     ww_lfo_t lfo[2];
+    float lrate[2];                  /* LFO rate modulation from the matrix (last block), octaves / 3 */
     float amp, fade, fade_step;      /* this block's start values; reached per sample */
     float pos;                       /* wave position at the last block's end (with modulation) */
     float pan;
@@ -65,7 +66,10 @@ typedef struct {
     uint32_t rng;
 } ww_arp_t;
 
+#ifndef WW_FX_T_DEFINED
+#define WW_FX_T_DEFINED
 typedef struct ww_fx_s ww_fx_t;
+#endif
 
 typedef struct {
     float sr;

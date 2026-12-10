@@ -33,3 +33,9 @@ jobs:
         with:
           name: compare
           path: build/compare.txt
+      - name: Web test page (engine compiled to WebAssembly)
+        run: make web PLUGIN=plugin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-test-page
+          path: build/web/index.html

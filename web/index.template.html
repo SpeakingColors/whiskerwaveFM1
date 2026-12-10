@@ -1,0 +1,442 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>WhiskerWave FM1 test page</title>
+<meta name="claude:search" content="A playable test page for the WhiskerWave FM1 wavetable synth engine, running the real C engine compiled to WebAssembly. Pick factory presets, turn knobs on ten pages (oscillator, filter, envelopes, LFOs, modulation, arp, effects, dynamics, output) and play the on-screen keys, a computer keyboard or a MIDI keyboard. Dark purple synth panel with wood side cheeks, a spectrum view and dB peak meters.">
+<style>
+:root{--bg:#120b1f;--panel:#1d1230;--panel2:#26183f;--line:#3a2a5c;--text:#efe8ff;--dim:#c9b8ef;--ocean:#398BC4;--sky:#6CC9F5;--peri:#774BF9;--orchid:#A43DFF;--pink:#FF1383}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{width:100%;height:100%;overflow:hidden;background:#07040d;color:var(--text);font:13px/1.25 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;user-select:none;-webkit-user-select:none;touch-action:none}
+#stage{position:absolute;left:50%;top:50%;width:1220px;height:780px;transform-origin:center center}
+#unit{position:absolute;inset:0;display:flex;border-radius:14px;overflow:hidden;box-shadow:0 10px 40px #000a}
+.wood{width:38px;background:
+ repeating-linear-gradient(92deg,#0000 0 6px,#0000001a 6px 7px,#0000 7px 15px,#ffffff0d 15px 16px),
+ linear-gradient(180deg,#5a3a22,#3e2614 30%,#6a4428 55%,#3a2312 80%,#55361f)}
+.wood.l{border-right:2px solid #1a0f07}.wood.r{border-left:2px solid #1a0f07}
+#face{flex:1;background:linear-gradient(180deg,var(--panel),#160d26);display:flex;flex-direction:column;padding:12px 14px;gap:10px}
+#top{display:flex;gap:12px;height:212px}
+#brand{width:170px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px}
+#brand h1{font-size:19px;letter-spacing:.5px;text-align:center}
+#brand h1 b{color:var(--pink)}
+#brand small{color:var(--dim);text-align:center}
+#screen{flex:1;background:#0a0716;border:2px solid var(--line);border-radius:10px;display:flex;gap:10px;padding:8px}
+#scrL{width:250px;display:flex;flex-direction:column;gap:5px}
+#pname{font-size:21px;color:var(--sky);font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#pcat{color:var(--orchid)}
+#ptouch{margin-top:auto;color:var(--text);min-height:36px}
+#ptouch b{color:var(--pink);font-size:16px}
+.prow{display:flex;gap:6px}
+button,select{background:var(--panel2);color:var(--text);border:1px solid var(--line);border-radius:7px;padding:6px 9px;font:inherit;cursor:pointer}
+button:hover,select:hover{border-color:var(--peri)}
+button.on{background:var(--peri);border-color:var(--orchid)}
+select{max-width:100%}
+#spec{flex:1;position:relative}
+#spec canvas{position:absolute;inset:0;width:100%;height:100%}
+#meters{width:96px;background:#0a0716;border:2px solid var(--line);border-radius:10px;position:relative}
+#meters canvas{position:absolute;inset:0;width:100%;height:100%}
+#tabs{display:flex;gap:5px;flex-wrap:nowrap}
+#tabs button{flex:1;padding:7px 4px;font-size:12px}
+#page{flex:1;background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:10px;display:grid;grid-template-columns:repeat(9,1fr);grid-auto-rows:118px;gap:6px;align-content:start}
+.kn{display:flex;flex-direction:column;align-items:center;gap:2px;position:relative}
+.kn .lab{font-size:11.5px;color:var(--dim);text-align:center;height:28px;display:flex;align-items:center}
+.kn canvas{width:58px;height:58px;cursor:ns-resize;touch-action:none}
+.kn .val{font-size:12px;color:var(--sky);height:16px;white-space:nowrap}
+.kn.mod .lab{color:var(--orchid)}
+#bottom{display:flex;gap:12px;height:150px}
+#perf{width:200px;display:flex;flex-direction:column;gap:6px}
+#wheels{display:flex;gap:8px;flex:1}
+.wh{flex:1;display:flex;flex-direction:column;align-items:center;gap:3px;color:var(--dim);font-size:11px}
+.wh input{writing-mode:vertical-lr;direction:rtl;height:90px;width:26px;accent-color:var(--orchid)}
+#kb{flex:1;position:relative;touch-action:none}
+.key{position:absolute;top:0;border-radius:0 0 6px 6px;border:1px solid #2b1e45}
+.key.w{background:linear-gradient(#f4effc,#d8cdec);height:100%;z-index:1}
+.key.b{background:linear-gradient(#2b1d44,#120b1f);height:60%;z-index:2}
+.key.down.w{background:linear-gradient(#c5a6ff,#a43dff)}
+.key.down.b{background:linear-gradient(#ff5aa8,#ff1383)}
+.key span{position:absolute;bottom:4px;width:100%;text-align:center;font-size:10px;color:#5a4a7a}
+#tip{position:fixed;z-index:9;max-width:280px;background:#000e;border:1px solid var(--orchid);color:var(--text);padding:7px 9px;border-radius:8px;font-size:12.5px;pointer-events:none;display:none}
+#start{position:absolute;inset:0;z-index:8;background:#07040dee;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;text-align:center;padding:30px}
+#start button{font-size:20px;padding:14px 30px;background:var(--peri)}
+#start p{max-width:620px;color:var(--dim)}
+</style>
+</head>
+<body>
+<div id="stage"><div id="unit">
+<div class="wood l"></div>
+<div id="face">
+ <div id="top">
+  <div id="brand">
+   <svg width="92" height="80" viewBox="0 0 92 80" aria-label="cat head logo"><defs><linearGradient id="cg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#6CC9F5"/><stop offset=".5" stop-color="#A43DFF"/><stop offset="1" stop-color="#FF1383"/></linearGradient></defs>
+    <path d="M10 6 L30 26 Q46 20 62 26 L82 6 L84 44 Q84 74 46 76 Q8 74 8 44 Z" fill="url(#cg)"/>
+    <ellipse cx="32" cy="46" rx="6" ry="8" fill="#120b1f"/><ellipse cx="60" cy="46" rx="6" ry="8" fill="#120b1f"/>
+    <path d="M42 58 L50 58 L46 63 Z" fill="#120b1f"/><path d="M46 63 Q40 68 35 64 M46 63 Q52 68 57 64" stroke="#120b1f" stroke-width="2" fill="none"/>
+    <path d="M2 54 L24 57 M2 62 L24 61 M90 54 L68 57 M90 62 L68 61" stroke="#efe8ff" stroke-width="1.6"/></svg>
+   <h1>Whisker<b>Wave</b> FM1</h1>
+   <small>engine test page<br><span id="ver"></span></small>
+  </div>
+  <div id="screen">
+   <div id="scrL">
+    <div id="pname">Loading</div><div id="pcat"></div>
+    <div class="prow"><button id="prev" data-tip="Previous preset.">&#9664;</button><select id="psel" data-tip="All factory presets, by category."></select><button id="next" data-tip="Next preset.">&#9654;</button></div>
+    <div class="prow"><button id="arpb" data-tip="Arp on or off, like the ARP button on the FM-1.">ARP</button><button id="latch" data-tip="Arp latch: the chord keeps playing after you let go.">Hold</button><button id="midi" data-tip="Use a MIDI keyboard connected to this computer or phone (the browser asks first).">MIDI</button><button id="panic" data-tip="All notes off.">Panic</button></div>
+    <div id="ptouch">Touch a knob to see its value here.</div>
+   </div>
+   <div id="spec" data-tip="Spectrum of the output, 20 Hz to 20 kHz, dB scale. Watch for fizz above the notes: that would be aliasing."><canvas id="specc"></canvas></div>
+  </div>
+  <div id="meters" data-tip="Output peak meters, left and right, in dBFS. The ceiling is the limiter's maximum."><canvas id="meterc"></canvas></div>
+ </div>
+ <div id="tabs"></div>
+ <div id="page"></div>
+ <div id="bottom">
+  <div id="perf">
+   <div id="wheels">
+    <div class="wh" data-tip="Pitch bend. Springs back to the middle."><input id="bend" type="range" min="-1" max="1" step="0.001" value="0">Bend</div>
+    <div class="wh" data-tip="Mod wheel. Each preset routes it in the matrix (MOD page)."><input id="wheel" type="range" min="0" max="1" step="0.001" value="0">Mod</div>
+    <div class="wh" data-tip="Keyboard octave. Computer keys: A W S E D F T G Y H U J K O L P ; play notes, Z and X move the octave."><button id="octu">+</button><b id="octv">4</b><button id="octd">-</button>Oct</div>
+   </div>
+  </div>
+  <div id="kb"></div>
+ </div>
+</div>
+<div class="wood r"></div>
+</div>
+<div id="start"><h2>WhiskerWave FM1</h2><p>This page runs the same C engine that will run on the M-VAVE FM-1 (compiled for the browser). Pick presets, turn knobs, play the keys, a computer keyboard or a MIDI keyboard. Headphones or monitors recommended; the presets peak around -2 dBFS.</p><button id="go">Start sound</button></div>
+</div>
+<div id="tip"></div>
+<script id="wasm" type="application/octet-stream">@@WASM@@</script>
+<script>
+"use strict";
+const VERSION = "@@VERSION@@";
+document.getElementById("ver").textContent = VERSION;
+
+/* ---------------- worklet: the engine runs here ---------------- */
+const WORKLET = `
+class WW extends AudioWorkletProcessor {
+  constructor() {
+    super(); this.x = null; this.pk = [0, 0]; this.n = 0;
+    this.port.onmessage = async (ev) => {
+      const m = ev.data;
+      if (m.t === 'load') {
+        const { instance } = await WebAssembly.instantiate(m.bytes, {});
+        this.x = instance.exports; this.x.wa_init(sampleRate);
+        this.L = new Float32Array(this.x.memory.buffer, this.x.wa_left(), 128);
+        this.R = new Float32Array(this.x.memory.buffer, this.x.wa_right(), 128);
+        this.port.postMessage({ t: 'ready' }); return;
+      }
+      if (!this.x) return;
+      const x = this.x;
+      if (m.t === 'set') x.wa_set(m.id, m.v);
+      else if (m.t === 'on') x.wa_on(m.n, m.v);
+      else if (m.t === 'off') x.wa_off(m.n);
+      else if (m.t === 'bend') x.wa_bend(m.v);
+      else if (m.t === 'wheel') x.wa_wheel(m.v);
+      else if (m.t === 'preset') { x.wa_preset(m.i); this.sendAll(); }
+      else if (m.t === 'panic') { for (let n = 0; n < 128; n++) x.wa_off(n); }
+      else if (m.t === 'get') this.sendAll();
+    };
+  }
+  sendAll() { const x = this.x, v = []; for (let i = 0; i < x.wa_nparams(); i++) v.push(x.wa_get(i)); this.port.postMessage({ t: 'params', v }); }
+  process(inp, out) {
+    const o = out[0]; if (!this.x) return true;
+    this.x.wa_render();
+    if (this.L.buffer !== this.x.memory.buffer) { this.L = new Float32Array(this.x.memory.buffer, this.x.wa_left(), 128); this.R = new Float32Array(this.x.memory.buffer, this.x.wa_right(), 128); }
+    o[0].set(this.L); if (o[1]) o[1].set(this.R);
+    for (let i = 0; i < 128; i++) { const a = Math.abs(this.L[i]), b = Math.abs(this.R[i]); if (a > this.pk[0]) this.pk[0] = a; if (b > this.pk[1]) this.pk[1] = b; }
+    if (++this.n >= 10) { this.port.postMessage({ t: 'pk', l: this.pk[0], r: this.pk[1] }); this.pk = [0, 0]; this.n = 0; }
+    return true;
+  }
+}
+registerProcessor('ww', WW);`;
+
+/* ---------------- wasm bytes and the parameter list (read in the page too) ---------------- */
+function b64(s) { const bin = atob(s.trim()); const u = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i); return u; }
+const BYTES = b64(document.getElementById("wasm").textContent);
+const X = new WebAssembly.Instance(new WebAssembly.Module(BYTES), {}).exports;
+const cstr = p => { const m = new Uint8Array(X.memory.buffer); let s = ""; while (m[p]) s += String.fromCharCode(m[p++]); return s; };
+const NP = X.wa_nparams();
+const P = []; const K = {};
+for (let i = 0; i < NP; i++) { const p = { i, key: cstr(X.wa_pkey(i)), name: cstr(X.wa_pname(i)), lo: X.wa_pmin(i), hi: X.wa_pmax(i), def: X.wa_pdef(i), step: X.wa_pstep(i) }; p.v = p.def; P.push(p); K[p.key] = p; }
+const TABLES = []; for (let i = 0; i < X.wa_ntables(); i++) TABLES.push(cstr(X.wa_tname(i)));
+const PRESETS = []; for (let i = 0; i < X.wa_npresets(); i++) PRESETS.push({ name: cstr(X.wa_preset_name(i)), cat: cstr(X.wa_preset_cat(i)) });
+
+/* ---------------- names, units, tips ---------------- */
+const DIVS = ["1/32", "1/16T", "1/16", "1/8T", "1/16D", "1/8", "1/4T", "1/8D", "1/4", "1/4D", "1/2", "1 bar", "2 bars"];
+const SRC = ["Off", "LFO 1", "LFO 2", "Env 2", "Velocity", "Mod wheel", "Pressure", "Key", "Random"];
+const DST = ["Off", "Pitch", "Position", "Cutoff", "Resonance", "Level", "Pan", "Detune", "Warp", "LFO1 rate", "LFO2 rate", "Sub"];
+const ENUM = {
+  TABLE: TABLES,
+  WARP: ["Off", "Bend", "PWM", "Sync", "Fold", "Clip"],
+  UMODE: ["Classic", "Supersaw", "JP Super", "Octaves", "Power", "Minor"],
+  FTYPE: ["Off", "LP 12", "LP 24", "HP 12", "HP 24", "BP 12", "Notch", "Ladder 24", "Acid 18", "Dirty 12", "Mono Ladder", "Raw 12", "Morph", "Vowel", "Phaser", "DJ"],
+  L1SHAPE: ["Sine", "Triangle", "Saw up", "Saw down", "Square", "Sample hold", "Smooth random"],
+  L1SYNC: ["Free"].concat(DIVS), L1RETRIG: ["Free", "Per note"],
+  VMODE: ["Poly", "Mono", "Legato"],
+  ARP: ["Off", "On"], ARPLATCH: ["Off", "On"],
+  ARPORD: ["Up", "Down", "Up-down", "Down-up", "As played", "Random", "Chord", "Up x2", "Outside-in", "Inside-out", "Pedal top", "Pedal bottom"],
+  ARPDIV: DIVS, DLDIV: DIVS,
+  DRVTYPE: ["Tube", "Tape", "Hard"], CHMODE: ["1 voice", "2 voices", "3 voices"],
+  DLPING: ["Stereo", "Ping-pong"], OPTO: ["Off", "On"], OTTLOW: ["Skip", "On"], MB: ["Off", "On"], MBLOW: ["Off", "On"]
+};
+ENUM.L2SHAPE = ENUM.L1SHAPE; ENUM.L2SYNC = ENUM.L1SYNC; ENUM.L2RETRIG = ENUM.L1RETRIG;
+for (let m = 1; m <= 6; m++) { ENUM["M" + m + "S"] = SRC; ENUM["M" + m + "D"] = DST; }
+const HZ = ["CUT", "LOWCUT", "EQMF", "DSFREQ", "RVLOCUT", "MONOB", "L1RATE", "L2RATE", "CHRATE"];
+const MS = ["ATK", "HOLD", "DEC", "REL", "E2A", "E2D", "E2R", "GLIDE", "L1FADE", "L2FADE", "RVPRE"];
+const DB = ["EQLO", "EQMID", "EQHI", "MBIN", "CEIL", "MASTER"];
+const LOG = HZ.concat(MS).filter(k => K[k].hi / Math.max(K[k].lo, .01) >= 50);
+const TIP = {
+  TABLE: "Wavetable. 28 tables from the WhiskerWave plugin, rebuilt band-limited for the FM-1.", POS: "Position in the table: morphs smoothly through its 32 frames.",
+  OCT: "Octave shift.", SEMI: "Semitone shift.", FINE: "Fine tune in cents.", LEVEL: "Oscillator level.", RND: "Start phase random. 0 = every note starts the same (punchy), 100% = wide and natural.",
+  WARP: "Warp mode: Bend moves the wave's middle, PWM subtracts a shifted copy, Sync restarts a faster copy, Fold and Clip shape the level (anti-aliased).", WAMT: "Warp amount.",
+  SUB: "Sine sub oscillator one octave down, in the centre.", UNI: "Unison voices per note.", UDET: "Unison detune.", UMODE: "Unison style: Classic, Supersaw, JP Super (JP-8000 style curve), Octaves, Power (fifths), Minor chord.",
+  UBLEND: "Level of the side voices against the centre.", USPREAD: "Stereo spread of the unison voices.",
+  FTYPE: "Filter model, ported from the WhiskerWave plugin.", CUT: "Filter cutoff.", RES: "Filter resonance.", FDRIVE: "Drive into the filter (oversampled, level matched).", FSHAPE: "Shape: for Morph and Vowel it moves the response.", KTRK: "Key tracking of the cutoff.", FENV: "Envelope 2 to cutoff, up or down.", FVEL: "Velocity to cutoff.",
+  ATK: "Amp attack.", HOLD: "Amp hold.", DEC: "Amp decay.", SUS: "Amp sustain.", REL: "Amp release.", ACURVE: "Attack curve.", CURVE: "Decay and release curve.", VELSENS: "How much velocity changes the level.",
+  E2A: "Envelope 2 attack (filter and matrix).", E2D: "Envelope 2 decay.", E2S: "Envelope 2 sustain.", E2R: "Envelope 2 release.",
+  POLY: "Most notes at once.", VMODE: "Poly, Mono (retrigger) or Legato (glide, no retrigger).", GLIDE: "Glide time.", BENDR: "Pitch bend range in semitones.",
+  TEMPO: "Tempo for the arp, synced LFOs and the delay. On the FM-1 it follows MIDI clock.",
+  ARP: "Arp on or off.", ARPORD: "Arp order.", ARPDIV: "Arp step length.", ARPOCT: "Arp octaves.", ARPGATE: "Arp note length.", ARPSWING: "Arp swing.", ARPLATCH: "Arp latch.", ARPRHY: "Arp rhythm pattern: which steps play.",
+  LOWCUT: "Low cut before the effects.", EQLO: "Low shelf.", EQMF: "Mid band frequency.", EQMID: "Mid band gain.", EQHI: "High shelf.",
+  DRV: "Drive (anti-aliased, level matched so it does not just get louder).", DRVTYPE: "Drive character.", DRVTONE: "Tone after the drive.", DRVMIX: "Drive dry/wet.",
+  CHMIX: "Chorus amount.", CHRATE: "Chorus speed.", CHDEPTH: "Chorus depth.", CHMODE: "Chorus voices.",
+  DLMIX: "Delay amount.", DLDIV: "Delay time in beats.", DLFB: "Delay feedback.", DLTONE: "Delay tone (darker to brighter).", DLPING: "Ping-pong delay.",
+  RVMIX: "Reverb amount.", RVSIZE: "Reverb size and decay.", RVDAMP: "Reverb damping (darker tail).", RVPRE: "Reverb pre-delay.", RVLOCUT: "Low cut into the reverb, keeps the low end clean.",
+  DSAMT: "Disperser: all-pass phase smear, the modern rave 'zap'.", DSFREQ: "Disperser frequency.", DSPINCH: "Disperser pinch (how narrow).",
+  OPTO: "Opto compressor on or off: smooth, program dependent.", OPPEAK: "Opto peak reduction.", OPGAIN: "Opto make-up gain.", OPMIX: "Opto dry/wet.",
+  OTT: "OTT style three-band up and down compression depth.", OTTUP: "OTT upward amount.", OTTDN: "OTT downward amount.", OTTLOW: "Skip the low band so the sub stays clean.",
+  MB: "Multiband compressor and limiter, the Trance Master 2 settings.", MBMIX: "Multiband dry/wet.", MBIN: "Multiband input gain.", MBLOW: "Include the low band.",
+  MONOB: "Bass below this frequency goes mono (0 = off).", WIDTH: "Stereo width.", CLIP: "Loudness clipper: up to +6 dB into a soft clip at the ceiling (anti-aliased).", CEIL: "Limiter ceiling: the output never goes above it.", MASTER: "Master level before the clipper and limiter."
+};
+for (let n = 1; n <= 2; n++) { TIP["L" + n + "SHAPE"] = "LFO " + n + " shape."; TIP["L" + n + "RATE"] = "LFO " + n + " rate (when not synced)."; TIP["L" + n + "SYNC"] = "LFO " + n + " tempo sync."; TIP["L" + n + "RETRIG"] = "Free: one LFO for all notes. Per note: restarts with each note."; TIP["L" + n + "FADE"] = "LFO " + n + " fade-in after the note starts."; }
+for (let m = 1; m <= 6; m++) { TIP["M" + m + "S"] = "Mod " + m + " source."; TIP["M" + m + "D"] = "Mod " + m + " target."; TIP["M" + m + "A"] = "Mod " + m + " amount, plus or minus."; }
+
+const PAGES = [
+  ["OSC", "TABLE POS OCT SEMI FINE LEVEL RND SUB WARP WAMT UNI UDET UMODE UBLEND USPREAD"],
+  ["FILTER", "FTYPE CUT RES FDRIVE FSHAPE KTRK FENV FVEL"],
+  ["ENV", "ATK HOLD DEC SUS REL ACURVE CURVE VELSENS E2A E2D E2S E2R"],
+  ["LFO", "L1SHAPE L1RATE L1SYNC L1RETRIG L1FADE L2SHAPE L2RATE L2SYNC L2RETRIG L2FADE"],
+  ["MOD", "M1S M1D M1A M2S M2D M2A M3S M3D M3A M4S M4D M4A M5S M5D M5A M6S M6D M6A"],
+  ["VOICE", "POLY VMODE GLIDE BENDR TEMPO ARP ARPORD ARPDIV ARPOCT ARPGATE ARPSWING ARPLATCH ARPRHY"],
+  ["EQ DRIVE", "LOWCUT EQLO EQMF EQMID EQHI DRV DRVTYPE DRVTONE DRVMIX CHMIX CHRATE CHDEPTH CHMODE"],
+  ["SPACE", "DLMIX DLDIV DLFB DLTONE DLPING RVMIX RVSIZE RVDAMP RVPRE RVLOCUT DSAMT DSFREQ DSPINCH"],
+  ["DYNAMICS", "OPTO OPPEAK OPGAIN OPMIX OTT OTTUP OTTDN OTTLOW MB MBMIX MBIN MBLOW"],
+  ["OUTPUT", "MONOB WIDTH CLIP CEIL MASTER"]
+];
+
+function fmt(p, v) {
+  if (ENUM[p.key]) return ENUM[p.key][Math.round(v)] ?? String(Math.round(v));
+  if (p.key === "ARPRHY") return "Pattern " + (Math.round(v) + 1);
+  if (HZ.includes(p.key)) return v >= 1000 ? (v / 1000).toFixed(v >= 10000 ? 1 : 2) + " kHz" : (v < 10 ? v.toFixed(2) : Math.round(v)) + " Hz";
+  if (MS.includes(p.key)) return v >= 1000 ? (v / 1000).toFixed(2) + " s" : (v < 10 ? v.toFixed(1) : Math.round(v)) + " ms";
+  if (DB.includes(p.key)) return (v > 0 ? "+" : "") + v.toFixed(1) + " dB";
+  if (p.key === "FINE") return Math.round(v) + " ct";
+  if (p.key === "TEMPO") return Math.round(v) + " BPM";
+  if (p.key === "WIDTH") return Math.round(v * 100) + "%";
+  if (p.step >= 1) return (v > 0 && p.lo < 0 ? "+" : "") + Math.round(v);
+  if (p.lo === 0 && p.hi <= 1) return Math.round(v * 100) + "%";
+  if (p.lo === -1 && p.hi === 1) return (v > 0 ? "+" : "") + Math.round(v * 100) + "%";
+  return v.toFixed(2);
+}
+const isLog = p => LOG.includes(p.key);
+function toN(p, v) { if (isLog(p)) { const lo = Math.max(p.lo, .01); return Math.log(Math.max(v, lo) / lo) / Math.log(p.hi / lo); } return (v - p.lo) / (p.hi - p.lo); }
+function fromN(p, n) { n = Math.min(1, Math.max(0, n)); let v; if (isLog(p)) { const lo = Math.max(p.lo, .01); v = lo * Math.pow(p.hi / lo, n); if (p.lo === 0 && n < .002) v = 0; } else v = p.lo + n * (p.hi - p.lo); if (p.step >= 1) v = Math.round(v / p.step) * p.step; return v; }
+
+/* ---------------- audio ---------------- */
+let ac = null, node = null, an = null;
+const send = m => { if (node) node.port.postMessage(m); };
+function setParam(p, v, fromEngine) { p.v = v; if (!fromEngine) send({ t: "set", id: p.i, v }); const k = knobs[p.key]; if (k) k.draw(); if (p.key === "ARP") uiArp(); if (p.key === "ARPLATCH") uiArp(); }
+function touch(p) { document.getElementById("ptouch").innerHTML = p.name + "<br><b>" + fmt(p, p.v) + "</b>"; }
+
+document.getElementById("go").onclick = async () => {
+  ac = new AudioContext({ sampleRate: 44100, latencyHint: "interactive" });
+  try { await ac.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET], { type: "application/javascript" }))); }
+  catch (err) { await ac.audioWorklet.addModule("data:application/javascript;base64," + btoa(WORKLET)); }
+  node = new AudioWorkletNode(ac, "ww", { numberOfInputs: 0, outputChannelCount: [2] });
+  an = ac.createAnalyser(); an.fftSize = 8192; an.smoothingTimeConstant = .6; an.minDecibels = -110; an.maxDecibels = 0;
+  node.connect(ac.destination); node.connect(an);
+  node.port.onmessage = ev => {
+    const m = ev.data;
+    if (m.t === "ready") { loadPreset(1); }
+    else if (m.t === "params") { m.v.forEach((v, i) => setParam(P[i], v, true)); }
+    else if (m.t === "pk") { meter.l = Math.max(m.l, meter.l * .82); meter.r = Math.max(m.r, meter.r * .82); meter.hl = Math.max(meter.hl, m.l); meter.hr = Math.max(meter.hr, m.r); }
+  };
+  node.port.postMessage({ t: "load", bytes: BYTES });
+  await ac.resume();
+  document.getElementById("start").style.display = "none";
+  requestAnimationFrame(frame);
+};
+
+/* ---------------- presets ---------------- */
+const psel = document.getElementById("psel");
+let cur = 1;
+{ const cats = [...new Set(PRESETS.map(p => p.cat))]; for (const c of cats) { const g = document.createElement("optgroup"); g.label = c; PRESETS.forEach((p, i) => { if (p.cat === c) { const o = document.createElement("option"); o.value = i; o.textContent = p.name; g.appendChild(o); } }); psel.appendChild(g); } }
+function loadPreset(i) { cur = (i + PRESETS.length) % PRESETS.length; psel.value = cur; document.getElementById("pname").textContent = PRESETS[cur].name; document.getElementById("pcat").textContent = PRESETS[cur].cat; send({ t: "preset", i: cur }); }
+psel.onchange = () => loadPreset(+psel.value);
+document.getElementById("prev").onclick = () => loadPreset(cur - 1);
+document.getElementById("next").onclick = () => loadPreset(cur + 1);
+function uiArp() { document.getElementById("arpb").classList.toggle("on", K.ARP.v >= .5); document.getElementById("latch").classList.toggle("on", K.ARPLATCH.v >= .5); }
+document.getElementById("arpb").onclick = () => { setParam(K.ARP, K.ARP.v >= .5 ? 0 : 1); touch(K.ARP); };
+document.getElementById("latch").onclick = () => { setParam(K.ARPLATCH, K.ARPLATCH.v >= .5 ? 0 : 1); touch(K.ARPLATCH); };
+document.getElementById("panic").onclick = () => { send({ t: "panic" }); document.querySelectorAll(".key.down").forEach(k => k.classList.remove("down")); };
+
+/* ---------------- knobs ---------------- */
+const knobs = {};
+const tabs = document.getElementById("tabs"), page = document.getElementById("page");
+let tabBtns = [];
+function showPage(ix) {
+  tabBtns.forEach((b, i) => b.classList.toggle("on", i === ix));
+  page.innerHTML = ""; for (const k in knobs) delete knobs[k];
+  for (const key of PAGES[ix][1].split(" ")) {
+    const p = K[key]; if (!p) continue;
+    const d = document.createElement("div"); d.className = "kn" + (/^M\d/.test(key) ? " mod" : "");
+    d.dataset.tip = (TIP[key] || p.name) + " Drag up or down; double-click for default.";
+    const lab = document.createElement("div"); lab.className = "lab"; lab.textContent = p.name;
+    const c = document.createElement("canvas"); c.width = 116; c.height = 116;
+    const val = document.createElement("div"); val.className = "val";
+    d.append(lab, c, val); page.appendChild(d);
+    const k = { p, draw() {
+      const g = c.getContext("2d"), n = toN(p, p.v); g.clearRect(0, 0, 116, 116);
+      const a0 = Math.PI * .75, a1 = Math.PI * 2.25, bip = p.lo < 0 && p.hi > 0 && !ENUM[key];
+      g.lineWidth = 9; g.lineCap = "round";
+      g.strokeStyle = "#3a2a5c"; g.beginPath(); g.arc(58, 58, 44, a0, a1); g.stroke();
+      const grad = g.createLinearGradient(10, 100, 106, 10); grad.addColorStop(0, "#398BC4"); grad.addColorStop(.5, "#774BF9"); grad.addColorStop(1, "#FF1383");
+      g.strokeStyle = grad; g.beginPath();
+      const an = a0 + n * (a1 - a0), mid = a0 + toN(p, 0) * (a1 - a0);
+      if (bip) g.arc(58, 58, 44, Math.min(mid, an), Math.max(mid, an)); else g.arc(58, 58, 44, a0, an);
+      g.stroke();
+      g.fillStyle = "#1d1230"; g.beginPath(); g.arc(58, 58, 32, 0, 7); g.fill();
+      g.strokeStyle = "#efe8ff"; g.lineWidth = 5; g.beginPath(); g.moveTo(58 + Math.cos(an) * 12, 58 + Math.sin(an) * 12); g.lineTo(58 + Math.cos(an) * 30, 58 + Math.sin(an) * 30); g.stroke();
+      val.textContent = fmt(p, p.v);
+    } };
+    knobs[key] = k; k.draw();
+    let y0 = 0, n0 = 0, drag = false;
+    c.addEventListener("pointerdown", e => { drag = true; y0 = e.clientY; n0 = toN(p, p.v); c.setPointerCapture(e.pointerId); touch(p); hideTip(); });
+    c.addEventListener("pointermove", e => { if (!drag) return; const sc = stageScale(); const steps = p.step >= 1 ? (p.hi - p.lo) : 0; const range = steps && steps < 30 ? Math.max(60, steps * 14) : 220; const n = n0 + (y0 - e.clientY) / sc / range * (e.shiftKey ? .2 : 1); setParam(p, fromN(p, n)); touch(p); });
+    c.addEventListener("pointerup", () => { drag = false; });
+    c.addEventListener("dblclick", () => { setParam(p, p.def); touch(p); });
+    c.addEventListener("wheel", e => { e.preventDefault(); const st = p.step >= 1 ? p.step : 0; const v = st ? p.v + (e.deltaY < 0 ? st : -st) : fromN(p, toN(p, p.v) + (e.deltaY < 0 ? .01 : -.01)); setParam(p, Math.min(p.hi, Math.max(p.lo, v))); touch(p); }, { passive: false });
+  }
+}
+PAGES.forEach((pg, i) => { const b = document.createElement("button"); b.textContent = pg[0]; b.onclick = () => showPage(i); tabs.appendChild(b); tabBtns.push(b); });
+showPage(0);
+
+/* ---------------- keyboard ---------------- */
+const kb = document.getElementById("kb");
+let oct = 4; const held = new Map();
+const NKEYS = 25;
+function buildKb() {
+  kb.innerHTML = ""; const whites = []; for (let i = 0; i < NKEYS; i++) if (![1, 3, 6, 8, 10].includes(i % 12)) whites.push(i);
+  const W = 100 / whites.length; let wi = 0;
+  for (let i = 0; i < NKEYS; i++) {
+    const black = [1, 3, 6, 8, 10].includes(i % 12); const k = document.createElement("div"); k.className = "key " + (black ? "b" : "w"); k.dataset.i = i;
+    if (black) { k.style.left = (wi * W - W * .32) + "%"; k.style.width = (W * .64) + "%"; } else { k.style.left = (wi * W) + "%"; k.style.width = W + "%"; if (i % 12 === 0) k.innerHTML = "<span>C" + (oct + i / 12) + "</span>"; wi++; }
+    kb.appendChild(k);
+  }
+}
+buildKb();
+const noteOf = el => (oct + 1) * 12 + (+el.dataset.i);
+function on(n, v = .85) { if (n < 0 || n > 127) return; send({ t: "on", n, v }); mark(n, true); }
+function off(n) { send({ t: "off", n }); mark(n, false); }
+function mark(n, d) { const i = n - (oct + 1) * 12; const el = kb.querySelector('[data-i="' + i + '"]'); if (el) el.classList.toggle("down", d); }
+kb.addEventListener("pointerdown", e => { const el = e.target.closest(".key"); if (!el || !node) return; const n = noteOf(el); const r = el.getBoundingClientRect(); const vel = Math.min(1, .45 + .6 * (e.clientY - r.top) / r.height); held.set(e.pointerId, n); on(n, vel); kb.setPointerCapture(e.pointerId); });
+kb.addEventListener("pointermove", e => { if (!held.has(e.pointerId)) return; const el = document.elementFromPoint(e.clientX, e.clientY)?.closest(".key"); if (!el) return; const n = noteOf(el); if (n !== held.get(e.pointerId)) { off(held.get(e.pointerId)); held.set(e.pointerId, n); on(n); } });
+const up = e => { if (held.has(e.pointerId)) { off(held.get(e.pointerId)); held.delete(e.pointerId); } };
+kb.addEventListener("pointerup", up); kb.addEventListener("pointercancel", up);
+const KEYMAP = "awsedftgyhujkolp;'"; const keyDown = new Map();
+window.addEventListener("keydown", e => {
+  if (e.repeat || e.metaKey || e.ctrlKey || !node || e.target.tagName === "SELECT") return;
+  const k = e.key.toLowerCase();
+  if (k === "z") { setOct(oct - 1); return; } if (k === "x") { setOct(oct + 1); return; }
+  const i = KEYMAP.indexOf(k); if (i < 0) return; const n = (oct + 1) * 12 + i; keyDown.set(k, n); on(n);
+});
+window.addEventListener("keyup", e => { const k = e.key.toLowerCase(); if (keyDown.has(k)) { off(keyDown.get(k)); keyDown.delete(k); } });
+function setOct(o) { o = Math.max(1, Math.min(7, o)); if (o === oct) return; send({ t: "panic" }); oct = o; document.getElementById("octv").textContent = oct; buildKb(); }
+document.getElementById("octu").onclick = () => setOct(oct + 1);
+document.getElementById("octd").onclick = () => setOct(oct - 1);
+const bend = document.getElementById("bend"), wheel = document.getElementById("wheel");
+bend.oninput = () => send({ t: "bend", v: +bend.value });
+const springBack = () => { bend.value = 0; send({ t: "bend", v: 0 }); };
+bend.addEventListener("pointerup", springBack); bend.addEventListener("change", springBack);
+wheel.oninput = () => send({ t: "wheel", v: +wheel.value });
+
+/* ---------------- MIDI ---------------- */
+document.getElementById("midi").onclick = async () => {
+  if (!navigator.requestMIDIAccess) { document.getElementById("ptouch").textContent = "This browser has no Web MIDI (Chrome, Edge and Opera have it)."; return; }
+  try {
+    const acc = await navigator.requestMIDIAccess();
+    const hook = () => { let n = 0; acc.inputs.forEach(inp => { n++; inp.onmidimessage = ev => { const [s, a, b] = ev.data, t = s & 0xF0;
+      if (t === 0x90 && b > 0) send({ t: "on", n: a, v: b / 127 }); else if (t === 0x80 || (t === 0x90 && b === 0)) send({ t: "off", n: a });
+      else if (t === 0xB0 && a === 1) { wheel.value = b / 127; send({ t: "wheel", v: b / 127 }); } else if (t === 0xE0) send({ t: "bend", v: ((b << 7 | a) - 8192) / 8192 }); }; });
+      document.getElementById("midi").classList.toggle("on", n > 0); document.getElementById("ptouch").textContent = n ? "MIDI: " + n + " input(s) connected." : "No MIDI inputs found."; };
+    hook(); acc.onstatechange = hook;
+  } catch (err) { document.getElementById("ptouch").textContent = "MIDI was not allowed."; }
+};
+
+/* ---------------- meters and spectrum ---------------- */
+const meter = { l: 0, r: 0, hl: 0, hr: 0, ht: 0 };
+const mc = document.getElementById("meterc"), sc = document.getElementById("specc");
+const DBMIN = -48;
+const dbY = (db, h, top, bot) => top + (bot - top) * (1 - (Math.max(DBMIN, Math.min(0, db)) - DBMIN) / -DBMIN);
+function frame(t) {
+  fit(mc); fit(sc);
+  const g = mc.getContext("2d"), w = mc.width, h = mc.height, s = w / 96, top = 14 * s, bot = h - 22 * s;
+  g.clearRect(0, 0, w, h);
+  const grad = g.createLinearGradient(0, bot, 0, top);
+  grad.addColorStop(0, "#398BC4"); grad.addColorStop(1 - 34 / 48, "#6CC9F5");
+  grad.addColorStop(1 - 22 / 48, "#774BF9"); grad.addColorStop(1 - 8 / 48, "#A43DFF"); grad.addColorStop(1 - 1 / 48, "#FF1383"); grad.addColorStop(1, "#FF1383");
+  if (t - meter.ht > 1500) { meter.hl = meter.l; meter.hr = meter.r; meter.ht = t; }
+  [[meter.l, meter.hl, 38], [meter.r, meter.hr, 62]].forEach(([v, hold, x]) => {
+    const db = 20 * Math.log10(v + 1e-9), y = dbY(db, h, top, bot);
+    g.fillStyle = "#26183f"; g.fillRect((x - 9) * s, top, 18 * s, bot - top);
+    g.fillStyle = grad; g.fillRect((x - 9) * s, y, 18 * s, bot - y);
+    const hy = dbY(20 * Math.log10(hold + 1e-9), h, top, bot); g.fillStyle = "#efe8ff"; g.fillRect((x - 9) * s, hy - 1.5 * s, 18 * s, 3 * s);
+  });
+  g.font = (10 * s) + "px system-ui"; g.textAlign = "right"; g.fillStyle = "#c9b8ef";
+  for (const d of [0, -6, -12, -18, -24, -36, -48]) { const y = dbY(d, h, top, bot); g.fillText(String(d), 25 * s, y + 3.5 * s); g.fillRect(27 * s, y, 2 * s, 1); }
+  g.textAlign = "center"; g.fillStyle = "#efe8ff";
+  const pk = 20 * Math.log10(Math.max(meter.hl, meter.hr) + 1e-9);
+  g.fillText((pk < -90 ? "-inf" : pk.toFixed(1)) + " dB", 50 * s, h - 7 * s);
+  g.fillText("L", 38 * s, 10 * s); g.fillText("R", 62 * s, 10 * s);
+  meter.l *= .97; meter.r *= .97;
+  /* spectrum */
+  const q = sc.getContext("2d"), W = sc.width, H = sc.height, ss = W / 600;
+  q.clearRect(0, 0, W, H);
+  const L = 34 * ss, B = H - 16 * ss, T = 6 * ss, R = W - 6 * ss;
+  const fx = f => L + (R - L) * Math.log(f / 20) / Math.log(1000), dy = d => T + (B - T) * (-d) / 96;
+  q.strokeStyle = "#2a1d45"; q.fillStyle = "#c9b8ef"; q.font = (10 * ss) + "px system-ui"; q.lineWidth = 1;
+  for (const d of [0, -24, -48, -72, -96]) { const y = dy(d); q.beginPath(); q.moveTo(L, y); q.lineTo(R, y); q.stroke(); q.textAlign = "right"; q.fillText(d + " dB", L - 3 * ss, y + 3 * ss); }
+  for (const [f, l] of [[50, "50"], [100, "100"], [500, "500"], [1000, "1k"], [5000, "5k"], [10000, "10k"]]) { const x = fx(f); q.beginPath(); q.moveTo(x, T); q.lineTo(x, B); q.stroke(); q.textAlign = "center"; q.fillText(l, x, H - 3 * ss); }
+  if (an) {
+    const buf = new Float32Array(an.frequencyBinCount); an.getFloatFrequencyData(buf);
+    const g2 = q.createLinearGradient(L, 0, R, 0); g2.addColorStop(0, "#6CC9F5"); g2.addColorStop(.6, "#A43DFF"); g2.addColorStop(1, "#FF1383");
+    q.strokeStyle = g2; q.lineWidth = 2 * ss; q.beginPath(); let first = true;
+    const bw = ac.sampleRate / an.fftSize;
+    for (let px = L; px <= R; px += 2 * ss) {
+      const f0 = 20 * Math.pow(1000, (px - L) / (R - L)), f1 = 20 * Math.pow(1000, (px + 2 * ss - L) / (R - L));
+      let m = -200; for (let b = Math.floor(f0 / bw); b <= Math.ceil(f1 / bw) && b < buf.length; b++) if (buf[b] > m) m = buf[b];
+      const y = dy(Math.max(-96, Math.min(0, m + 6)));
+      if (first) { q.moveTo(px, y); first = false; } else q.lineTo(px, y);
+    }
+    q.stroke();
+  }
+  requestAnimationFrame(frame);
+}
+function fit(c) { const r = c.getBoundingClientRect(), d = window.devicePixelRatio || 1; const w = Math.round(r.width * d), h = Math.round(r.height * d); if (c.width !== w || c.height !== h) { c.width = w; c.height = h; } }
+
+/* ---------------- layout: scale to fit, no scrollbars ---------------- */
+const stage = document.getElementById("stage");
+let scale = 1;
+function stageScale() { return scale; }
+function layout() { scale = Math.min(innerWidth / 1220, innerHeight / 780); stage.style.transform = "translate(-50%,-50%) scale(" + scale + ")"; }
+window.addEventListener("resize", layout); layout();
+
+/* ---------------- info bubbles after about a second ---------------- */
+const tip = document.getElementById("tip"); let tipT = 0;
+function hideTip() { clearTimeout(tipT); tip.style.display = "none"; }
+document.addEventListener("pointerover", e => { const el = e.target.closest("[data-tip]"); hideTip(); if (!el || e.pointerType === "touch") return;
+  tipT = setTimeout(() => { tip.textContent = el.dataset.tip; tip.style.display = "block"; const r = el.getBoundingClientRect(); let x = r.left, y = r.bottom + 6; tip.style.left = Math.min(x, innerWidth - 290) + "px"; tip.style.top = (y + tip.offsetHeight > innerHeight ? r.top - tip.offsetHeight - 6 : y) + "px"; }, 900); });
+document.addEventListener("pointerdown", hideTip);
+</script>
+</body>
+</html>
