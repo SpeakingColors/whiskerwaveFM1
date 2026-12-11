@@ -1,0 +1,16 @@
+#!/usr/bin/env python3
+"""ELF32 (little endian) to a flat image of its loadable segments by load address, from BASE on, with PAD zero bytes
+in front (the loader's 0x120). usage: elf2bin.py in.elf out.bin BASE PAD"""
+import struct, sys
+d = open(sys.argv[1], 'rb').read(); base = int(sys.argv[3], 0); pad = int(sys.argv[4], 0)
+assert d[:4] == b'\x7fELF' and d[4] == 1 and d[5] == 1, 'not ELF32 LE'
+phoff, = struct.unpack_from('<I', d, 28); phentsize, phnum = struct.unpack_from('<HH', d, 42)
+img = bytearray()
+for i in range(phnum):
+    p_type, p_off, p_vaddr, p_paddr, p_filesz, p_memsz, p_flags, p_align = struct.unpack_from('<8I', d, phoff + i * phentsize)
+    if p_type != 1 or p_filesz == 0 or p_paddr < base: continue
+    at = p_paddr - base
+    if len(img) < at + p_filesz: img.extend(b'\0' * (at + p_filesz - len(img)))
+    img[at:at + p_filesz] = d[p_off:p_off + p_filesz]
+open(sys.argv[2], 'wb').write(b'\0' * pad + bytes(img))
+print(f'{len(img)} bytes', file=sys.stderr)
