@@ -49,6 +49,8 @@ def div_of(i):
 SRC = {'l1': 1, 'l2': 2, 'e2': 3, 'vel': 4, 'wheel': 5, 'at': 6, 'key': 7, 'rnd': 8}
 DST = {'a.pos': (2, 1), 'f1.cut': (3, 5 / 6), 'f1.res': (4, 1), 'a.lvl': (5, 1), 'a.pan': (6, 1), 'a.ud': (7, 1), 'a.w1a': (8, 1), 's.sl': (11, 1)}
 
+def ch_all(pp): return [v for v in pp['chains'].values() if v]
+
 def translate(pp, defaults):
     P = dict(defaults); P.update(pp['p'])
     g = lambda k, d=0: P.get(k, d)
@@ -89,6 +91,9 @@ def translate(pp, defaults):
     # envelopes
     out.update(ATK=max(.5, g('e1.a', 2)), HOLD=g('e1.h'), DEC=max(1, g('e1.d', 400)), SUS=g('e1.s', .7), REL=max(1, g('e1.r', 180)), CURVE=g('e1.c', -.4))
     e2 = 'e2' if int(g('f1.es', 2)) == 2 else 'e1'
+    # the amp envelope as a modulation source: Env 2 takes its shape when the filter does not need Env 2's own
+    e1_src = any(sl['s'] == 'e1' for sl in pp['slots']) and (not g('f1.env') or int(g('f1.es', 2)) == 1)
+    if e1_src: e2 = 'e1'
     out.update(E2A=max(.5, g(e2 + '.a', 2)), E2D=max(1, g(e2 + '.d', 550)), E2S=g(e2 + '.s', .35), E2R=max(1, g(e2 + '.r', 200)))
     # LFOs
     for n in (1, 2):
@@ -98,11 +103,20 @@ def translate(pp, defaults):
                     f'L{n}RETRIG': 1 if int(g(l + '.mode')) == 0 else 0, f'L{n}FADE': g(l + '.fade')})
     # matrix
     k = 1
+    src = dict(SRC)
+    if e1_src: src['e1'] = 3
     for s in pp['slots']:
         if k > 6: break
-        if s['s'] in SRC and s['d'] in DST:
+        if s['s'] in src and s['d'] in DST:
             d, sc = DST[s['d']]
-            out.update({f'M{k}S': SRC[s['s']], f'M{k}D': d, f'M{k}A': round(max(-1, min(1, s['a'] * sc)), 3)}); k += 1
+            out.update({f'M{k}S': src[s['s']], f'M{k}D': d, f'M{k}A': round(max(-1, min(1, s['a'] * sc)), 3)}); k += 1
+    # the trance gate and the sidechain pump: LFO 2 on the level, in time
+    gate = next((n for c in ch_all(pp) for n in c if n.get('on') and n['type'] in ('tgate', 'pump')), None)
+    if gate and k <= 6:
+        gp = gate['p']; dv = [8, 5, 2, 0, 3, 1, 6, 9, 7, 4, 10, 11][int(gp.get('div', 4 if gate['type'] == 'tgate' else 2)) % 12]
+        if gate['type'] == 'tgate': out.update(L2SHAPE=4, L2SYNC=dv + 1, L2RETRIG=0); amt = -.5 * gp.get('depth', 1)
+        else: out.update(L2SHAPE=2, L2SYNC=dv + 1, L2RETRIG=0); amt = -.5 * gp.get('depth', .8)
+        out.update({f'M{k}S': 2, f'M{k}D': 5, f'M{k}A': round(amt, 3)}); k += 1
     # voice
     out.update(POLY=int(max(1, min(8, g('poly', 32)))), VMODE=int(g('vmode')), GLIDE=g('glide'), BENDR=int(g('bendr', 2)), TEMPO=g('bpm', 140))
     # FX: the first layer's chain, the sends, the master chain
@@ -111,7 +125,10 @@ def translate(pp, defaults):
     if 'eq' in first: out['LOWCUT'] = max(10, min(500, first['eq']['p'].get('hp', 20)))
     if 'chorus' in first:
         c = first['chorus']['p']; out.update(CHMIX=c.get('mix', .5), CHRATE=max(.05, min(5, c.get('rate', .6))), CHDEPTH=c.get('depth', .5), CHMODE=min(2, int(c.get('mode', 0))))
-    if 'dist' in first or 'dist' in mst:
+    if 'dist' in first and out.get('FTYPE', 'Off') != 'Off':
+        # the plugin's track distortion comes before its filter: the filter's own drive here, so the filter tames it
+        dn = first['dist']['p']; out['FDRIVE'] = round(min(1, dn.get('drive', 12) / 24 * dn.get('mix', 1) * 1.5), 3)
+    elif 'dist' in first or 'dist' in mst:
         dn = (first.get('dist') or mst['dist'])['p']; out.update(DRV=round(min(1, dn.get('drive', 12) / 30), 3), DRVMIX=dn.get('mix', 1))
     s1 = max(g('bus.t0.s1'), g('bus.t1.s1')); s2 = max(g('bus.t0.s2'), g('bus.t1.s2'))
     for n in ch.get('x1', []):
@@ -139,7 +156,7 @@ FREE = {  # name: (lo, hi, step, kind)
     'USPREAD': (0, 1, .2, 'lin'), 'SUB': (0, 1, .15, 'lin'), 'NOISE': (0, 1, .1, 'lin'),
     'EQLO': (-12, 12, 3, 'lin'), 'EQMID': (-12, 12, 3, 'lin'), 'EQMF': (200, 8000, 1.0, 'log'), 'EQHI': (-12, 12, 3, 'lin'),
     'LOWCUT': (10, 500, 1.0, 'log'), 'CHMIX': (0, 1, .15, 'lin'), 'RVMIX': (0, 1, .1, 'lin'), 'RVSIZE': (0, 1, .15, 'lin'),
-    'DLMIX': (0, 1, .1, 'lin'), 'WIDTH': (0, 2, .25, 'lin'), 'DRV': (0, 1, .15, 'lin'),
+    'DLMIX': (0, 1, .1, 'lin'), 'WIDTH': (0, 2, .25, 'lin'), 'DRV': (0, 1, .15, 'lin'), 'FDRIVE': (0, 1, .15, 'lin'),
     'ATK': (.5, 10000, 1.0, 'log'), 'DEC': (1, 10000, 1.0, 'log'), 'SUS': (0, 1, .15, 'lin'), 'REL': (1, 15000, 1.0, 'log'),
 }
 
@@ -153,12 +170,12 @@ def port(item):
     pat = M.PAT[cat]
     T = M.target(name, pat, FIX.get(name, {}).get('plugin'))
     d0 = M.distance(M.render(p, pat, f'/tmp/port_{os.getpid()}.f32'), T)[0]
-    free = {k: v for k, v in FREE.items() if k in p or k in ('EQLO', 'EQMID', 'EQMF', 'EQHI', 'WIDTH', 'LOWCUT')}
-    for k in ('EQLO', 'EQMID', 'EQHI'): p.setdefault(k, 0)
+    free = {k: v for k, v in FREE.items() if k in p or k in ('EQLO', 'EQMID', 'EQMF', 'EQHI', 'WIDTH', 'LOWCUT', 'CHMIX', 'RVMIX', 'DLMIX')}
+    for k in ('EQLO', 'EQMID', 'EQHI', 'CHMIX', 'RVMIX', 'DLMIX'): p.setdefault(k, 0)
     p.setdefault('EQMF', 1500); p.setdefault('WIDTH', 1); p.setdefault('LOWCUT', 20)
     log = []
     best, bd = M.tune(p, pat, T, free, rounds=3, log=log.append) if name != 'Init' else (p, d0)
-    best = {k: v for k, v in best.items() if not (k in ('EQLO', 'EQMID', 'EQHI') and abs(v) < .01) and not (k == 'WIDTH' and v == 1) and not (k == 'LOWCUT' and v <= 20)}
+    best = {k: v for k, v in best.items() if not (k in ('EQLO', 'EQMID', 'EQHI', 'CHMIX', 'RVMIX', 'DLMIX') and abs(v) < .01) and not (k == 'WIDTH' and v == 1) and not (k == 'LOWCUT' and v <= 20)}
     return dict(name=name, cat=cat, ref=name, before=round(d0, 2), after=round(bd, 2), p=best)
 
 if __name__ == '__main__':

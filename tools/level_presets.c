@@ -54,13 +54,17 @@ int main(void)
         play(i, 0, 1, &pk, &rms, &bad);                                  /* the stored MASTER first: this is the check */
         const float stored = E.p[WW_P_MASTER], sdb = 20.f * log10f(pk + 1e-9f);
         if (bad || fabsf(sdb - target) > .5f) { fprintf(stderr, "FAIL %s: peak %.2f dB with its stored master (target %.1f), %d bad samples: run make levels\n", ww_presets[i].name, sdb, target, bad); fails++; }
-        m = stored;
-        for (int it = 0; it < 6; it++) {
+        /* the master that puts the peak on the target: bisection (the peak only grows with the master) */
+        float lo = -60.f, hi = 24.f, best = stored, berr = 1e9f; m = stored;
+        for (int it = 0; it < 16; it++) {
             play(i, m, 0, &pk, &rms, &bad);
             const float pdb = 20.f * log10f(pk + 1e-9f);
-            if (fabsf(pdb - target) < .1f) break;
-            m += target - pdb; if (m > 12) m = 12; if (m < -60) m = -60;
+            if (fabsf(pdb - target) < berr) { berr = fabsf(pdb - target); best = m; }
+            if (berr < .1f) break;
+            if (pdb > target) hi = m; else lo = m;
+            m = (lo + hi) * .5f;
         }
+        m = best;
         printf("%s\t%.1f\t%.2f\t%.1f\t%d\n", ww_presets[i].name, m, sdb, 20.f * log10f(rms + 1e-9f), bad);
     }
     return fails != 0;

@@ -9,7 +9,7 @@ const uint16_t ww_lev_size[WW_NLEV] = {1024, 1024, 512, 512, 256, 128, 64, 32, 1
 const uint16_t ww_lev_off[WW_NLEV] = {1, 1028, 2055, 2570, 3085, 3344, 3475, 3542, 3577};   /* each level: size + 3 guards */
 int16_t ww_ram[WW_RAM_SAMPLES];
 
-static float re_[WW_LEV_CAP], im_[WW_LEV_CAP], cs[WW_LEV_CAP / 4 + 1];
+static float re_[WW_LEV_CAP], im_[WW_LEV_CAP], cs[WW_LEV_CAP / 4 + 1], tw_r[WW_LEV_CAP / 2], tw_i[WW_LEV_CAP / 2];
 static int cs_ready;
 
 /* cos(2 pi i / CAP) for i in 0..CAP/4; the other quarters by symmetry */
@@ -35,9 +35,10 @@ static void ifft(int n)
     }
     for (int len = 2; len <= n; len <<= 1) {
         const int step = WW_LEV_CAP / len, half = len >> 1;
+        for (int k = 0; k < half; k++) { tw_r[k] = cos_cap(k * step); tw_i[k] = sin_cap(k * step); }   /* once a stage */
         for (int i = 0; i < n; i += len)
             for (int k = 0; k < half; k++) {
-                const float wr = cos_cap(k * step), wi = sin_cap(k * step);
+                const float wr = tw_r[k], wi = tw_i[k];
                 const int a = i + k, b = a + half;
                 const float xr = re_[b] * wr - im_[b] * wi, xi = re_[b] * wi + im_[b] * wr;
                 re_[b] = re_[a] - xr; im_[b] = im_[a] - xi;

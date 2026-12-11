@@ -18,7 +18,7 @@ for i, pr in enumerate(bank):
     vals = []
     for k, v in pr['p'].items():
         if k not in params: sys.exit(f"{pr['name']}: unknown key {k}")
-        if k == 'TABLE': v = order.index(v)
+        if k in ('TABLE', 'BTABLE'): v = order.index(v)
         elif k == 'FTYPE': v = filt.index(v)
         lo, hi = params[k]
         if not lo <= float(v) <= hi: sys.exit(f"{pr['name']}: {k}={v} outside {lo}..{hi}")

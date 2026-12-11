@@ -86,20 +86,61 @@ Measured (tests/host_test.c): a stolen note bends the wave no more than the same
 Measured: every FX on, 6 notes x 8 unison, master +12 dB: peak 0.889 against a ceiling of 0.891, no bad
 samples, silent 12 s after the notes end. Delay 1/4 at 120 BPM: echo at 500 ms (plus the limiter's 1.5 ms).
 
+## Oscillator B, noise, pitch dive
+
+- Oscillator B: a second layer with its own table, octave, semi, fine, level, pan and up to 8 unison voices (own
+  detune). The RAM holds one built table, so B plays one frame: the frame at B position, built (2.4 ms on the device)
+  into one of two buffers and crossfaded over 10 ms when the table or position changes.
+- Unison up to 16 voices on A. The first two voices of each layer read with Hermite; the side voices read linearly
+  on the 8x and 16x oversampled levels (8 voices at one pitch: -59 to -70 dB aliasing, all-Hermite -71 to -74, the
+  plugin's Normal quality -54 to -66).
+- Noise: white, a one-pole low cut, mono to a different noise per ear. Pitch dive: the plugin's (start this far off,
+  fall into tune with exp(-3 t / time)).
+
+## On the FM-1's CPU
+
+`bench/` builds the engine with JieLi's pi32v2 compiler and the FM-1 firmwares' FPU flags (`-mcpu=r3 -mfprev1
+-ffp-contract=off`) and runs it in fm1-emu (joakimeriksson/fm1-emu); CI does it on every push. Instructions a sample
+(the budget at 360 MHz is 8,160 cycles a sample; the emulator counts one cycle an instruction):
+
+| scenario | before | now |
+| --- | --- | --- |
+| idle | 1,028 | 849 |
+| 1 note, 16 unison | 2,913 | 2,305 |
+| 8 notes x 8 unison | 8,925 | 5,693 |
+| 8 notes x 8 unison, LP 24 | 11,406 | 5,742 |
+| all FX, 1 note | 5,880 | 4,293 |
+| 8 x (8 A + 4 B), Ladder, all FX | 20,540 | 6,275 (the budget at work) |
+
+FX each, on one plain note (1,056 without): EQ 1,193, drive 1,336, chorus 1,325, delay 1,202, reverb 1,571,
+disperser (0.4) 1,499, opto 1,095, OTT 1,455, multiband 1,641, clipper 1,279.
+
+The engine keeps itself inside WW_CPU_BUDGET (6,000 a sample) with a cost model from these numbers: a new note gets
+the unison the budget leaves, and if not even one voice fits the oldest note gives way. The device may need fewer
+instructions per cycle than the emulator's model; the first build on the unit measures that.
+
+A table change builds 32 frames x 9 levels: 77 ms on the device before the FFT's twiddles were computed once a stage
+(the host went from 1.86 to 1.23 ms); the sound fades out for it and back in.
+
 ## Presets
 
-34 factory presets (`presets/presets.json`): leads, plucks, basses, keys, pads, arps and FX, built from the
-Studio 87 recipe libraries and the plugin's favourites rebuilt for one oscillator. `make levels` sets each
-MASTER so a typical phrase peaks at -2 dBFS (basses -5.5 dBFS); `make test` checks it.
+59 factory presets: the WhiskerWave plugin's presets of the same names, ported (`tools/port_plugin_presets.py`):
+translated into what the FM1 engine has, then tuned until they measure close to the plugin's own render (the plugin's
+JS engine, which is parity tested against the plugin). The distance (`match` in presets/presets.json) adds the
+long-term spectrum (1/3 octave, dB), the stereo width in three bands and the envelope. Most are 1 to 3; furthest:
+Acid Bass 6.3, Growl Bass 5.8, Hardstyle Screech 5.3 (the plugin's Scream filter and its distortion before the filter
+are approximated), Trance Gate Bass 4.8 (the plugin's pump is LFO 2 on the level here). Rawstyle Square Lead plays an
+octave lower than the plugin's, as the user plays it.
+
+`make levels` sets each MASTER so a phrase peaks at -2 dBFS (basses -5.5); `tools/preset_audit` checks every preset:
+no bad samples, no DC, no clicks at note on or off, basses mono under 120 Hz, no harsh top. `make test` runs both.
 
 ## Size and speed
 
-RAM: built table 230,080 B, FX 182,772 B, engine 16,824 B: 420 KiB. Felucca shows about 432 KiB usable, so
-the device layer has about 12 KiB; if it needs more, the delay drops to 0.5 s (22 KB) or the table level 0
-to 512 samples (33 KB). Host speed with everything on (8 notes x 8 unison, filter, all FX): 8.4 % of real
-time on a PC. The device numbers (CPU per voice, free RAM) come from the first build on the unit.
+RAM: tables 244,460 B (A and B's two frames), FX 117,616 B (the delay at half the rate: 0.75 s in 66 KB), engine
+23,968 B: 377 KiB of about 432 KiB. Flash: the benchmark image (code, tables, presets) is 725 KB; Felucca's app slot is
+568 KiB, so WhiskerWave FM1 needs its own flash layout (or a 512 KiB table budget, every frame within about -40 dB).
 
 ## Known
 
-A repeated note's restart now measures -35.3 dB (it was -42.7 dB before the filter and amp changes), still
-well under a note started from silence (-29.7 dB). Worth a look on the unit.
+A repeated note's restart measures -35.3 dB (a note from silence -29.7 dB). Worth a listen on the unit.

@@ -49,7 +49,8 @@ def features(x, pat):
 def distance(A, B):
     m = (A['spec'] > -45) | (B['spec'] > -45)
     ds = np.abs(np.maximum(A['spec'], -45) - np.maximum(B['spec'], -45))[m].mean()
-    dw = np.abs(np.clip(A['width'], -30, 6) - np.clip(B['width'], -30, 6)).mean()
+    lo = np.array([-20, -30, -30])        # under 250 Hz, all below -20 dB counts as mono (FM1 basses are mono there on purpose)
+    dw = np.abs(np.clip(A['width'], lo, 6) - np.clip(B['width'], lo, 6)).mean()
     n = min(len(A['env']), len(B['env']))
     me = (A['env'][:n] > -45) | (B['env'][:n] > -45)
     de = np.abs(A['env'][:n] - B['env'][:n])[me].mean() if me.any() else 0
@@ -78,7 +79,7 @@ def render(p, pat, out=None):
     if not np.isfinite(x).all(): raise FloatingPointError('bad samples with ' + ' '.join(fm1_args(p)))
     return features(x, pat)
 
-def tune(p, pat, T, free, rounds=3, log=print):
+def tune(p, pat, T, free, rounds=4, log=print):
     best = dict(p); bd = distance(render(best, pat), T)[0]
     for r in range(rounds):
         for k, (lo, hi, step, kind) in free.items():

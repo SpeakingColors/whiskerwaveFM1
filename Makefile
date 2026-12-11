@@ -16,7 +16,10 @@ GEN = build/gen/ww_tables_gen.c
 PGEN = build/gen/ww_presets_gen.c
 SRC = engine/ww_engine.c engine/ww_build.c engine/ww_filter.c engine/ww_fx.c $(GEN)
 
-all: device-rules build/host_test build/level_presets
+all: device-rules build/host_test build/level_presets build/preset_audit
+
+build/preset_audit: tools/preset_audit.c $(SRC) $(PGEN) engine/*.h
+	$(CC) $(CFLAGS) -D_DEFAULT_SOURCE -Iengine -o $@ tools/preset_audit.c $(SRC) $(PGEN) -lm
 
 # the FM-1's FPU is single precision: no double anywhere in the engine (the tests may use it)
 device-rules: $(SRC)
@@ -36,9 +39,10 @@ $(GEN): tools/make_tables.py $(PLUGIN)/data/ww_tables.bin
 build/host_test: tests/host_test.c $(SRC) engine/*.h
 	$(CC) $(CFLAGS) -D_DEFAULT_SOURCE -Iengine -o $@ tests/host_test.c $(SRC) -lm
 
-test: build/host_test build/level_presets
+test: build/host_test build/level_presets build/preset_audit
 	./build/host_test
 	./build/level_presets
+	./build/preset_audit
 
 WASM_EXPORTS = $(shell python3 tools/wasm_exports.py)
 build/wasm/ww.wasm: web/wasm_api.c web/wasm_stub.c $(SRC) $(PGEN) engine/*.h

@@ -146,7 +146,7 @@
     X(WIDTH, "Width", 0, 2, 1, 0, 1) \
     X(CLIP, "Clipper", 0, 1, 0, 0, 1) \
     X(CEIL, "Ceiling", -12, 0, -1, 0, 0) \
-    X(MASTER, "Master", -60, 12, -6, 0, 1) \
+    X(MASTER, "Master", -60, 24, -6, 0, 1) \
     X(TEMPO, "Tempo", 40, 250, 128, 0, 0)
 
 enum {
