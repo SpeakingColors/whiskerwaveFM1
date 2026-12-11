@@ -39,3 +39,42 @@ jobs:
         with:
           name: web-test-page
           path: build/web/index.html
+
+  device-bench:
+    # the engine on the FM-1's own CPU: JieLi's pi32v2 compiler with the FM-1 firmwares' FPU flags, run in fm1-emu
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Plugin tables (SpeakingColors/Whiskerwave-vst)
+        uses: actions/checkout@v4
+        with:
+          repository: SpeakingColors/Whiskerwave-vst
+          path: plugin
+          sparse-checkout: |
+            data/ww_tables.bin
+            src/TableNames.h
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install numpy
+      - name: Generated tables and presets
+        run: make PLUGIN=plugin build/gen/ww_tables_gen.c build/gen/ww_presets_gen.c
+      - name: JieLi pi32v2 toolchain
+        run: |
+          mkdir -p "$HOME/.jieli"
+          curl -fL --retry 3 https://pkgman.jieliapp.com/s/linux-toolchain | tar -xJ -C "$HOME/.jieli"
+          echo "JIELI_TOOLCHAIN=$(ls -d $HOME/.jieli/jieli-linux-toolchains-* | sort | tail -1)" >> "$GITHUB_ENV"
+      - name: fm1-emu (joakimeriksson/fm1-emu, MIT)
+        run: |
+          git clone https://github.com/joakimeriksson/fm1-emu "$HOME/fm1-emu"
+          git -C "$HOME/fm1-emu" checkout 6aa022580b3f264b58ff60a73896436c0775c5e8
+          cargo build --release --manifest-path "$HOME/fm1-emu/Cargo.toml" -p fm1-emu
+          echo "EMU=$HOME/fm1-emu/target/release/fm1-emu" >> "$GITHUB_ENV"
+      - name: Benchmark
+        run: sh bench/run_bench.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: device-bench
+          path: build/bench/*.txt
