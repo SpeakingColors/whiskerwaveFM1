@@ -10,13 +10,17 @@ PLUGIN ?= ../whiskerwave-vst
 TABLES ?= 0,34,2,3,30,28,38,4,33,29,16,5,27,11,26,39,37,8,31,6,12,23,24,17,14,25,18,15
 BUDGET_KIB ?= 640
 CC ?= cc
-CFLAGS ?= -O2 -std=c99 -Wall -Wextra -Wno-unused-parameter -ffp-contract=off -Werror=double-promotion
+CFLAGS ?= -O2 -std=c99 -Wall -Wextra -Wno-unused-parameter -ffp-contract=off
 
 GEN = build/gen/ww_tables_gen.c
 PGEN = build/gen/ww_presets_gen.c
 SRC = engine/ww_engine.c engine/ww_build.c engine/ww_filter.c engine/ww_fx.c $(GEN)
 
-all: build/host_test build/level_presets
+all: device-rules build/host_test build/level_presets
+
+# the FM-1's FPU is single precision: no double anywhere in the engine (the tests may use it)
+device-rules: $(SRC)
+	$(CC) -std=c99 -fsyntax-only -Wall -Werror=double-promotion -Werror=float-conversion -Iengine engine/*.c
 
 $(PGEN): tools/make_presets.py presets/presets.json engine/ww_params.h engine/ww_filter.c
 	mkdir -p build/gen
@@ -56,4 +60,4 @@ compare: build/host_test
 clean:
 	rm -rf build
 
-.PHONY: all test compare levels web clean
+.PHONY: all device-rules test compare levels web clean
