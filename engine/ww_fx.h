@@ -15,7 +15,7 @@ struct ww_engine_s;
 typedef struct ww_fx_s ww_fx_t;
 #endif
 
-#define WW_DELAY_MAX 33088           /* 0.75 s at 44.1 kHz, per channel */
+#define WW_DELAY_MAX 16548           /* 0.75 s at half the rate (the delay runs at 22 kHz, echoes to 9.5 kHz), per channel */
 #define WW_CHORUS_LEN 1024
 #define WW_PRE_LEN 4416              /* 100 ms of reverb pre-delay */
 #define WW_RV_LINES 8

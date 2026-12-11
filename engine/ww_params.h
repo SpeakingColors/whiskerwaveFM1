@@ -16,11 +16,28 @@
     X(WARP, "Warp", 0, 5, 0, 1, 0) \
     X(WAMT, "Warp amount", 0, 1, 0, 0, 1) \
     X(SUB, "Sub level", 0, 1, 0, 0, 1) \
-    X(UNI, "Unison", 1, 8, 1, 1, 0) \
+    X(UNI, "Unison", 1, 16, 1, 1, 0) \
     X(UDET, "Detune", 0, 1, 0.25f, 0, 1) \
     X(UMODE, "Unison mode", 0, 5, 0, 1, 0) \
     X(UBLEND, "Blend", 0, 1, 0.5f, 0, 1) \
     X(USPREAD, "Spread", 0, 1, 0.7f, 0, 1) \
+    /* oscillator B: a second layer on the same table */ \
+    X(BON, "Osc B", 0, 1, 0, 1, 0) \
+    X(BTABLE, "B table", 0, 27, 0, 1, 0) \
+    X(BPOS, "B position", 0, 1, 0, 0, 0) \
+    X(BOCT, "B octave", -3, 3, 0, 1, 0) \
+    X(BSEMI, "B semi", -24, 24, 0, 1, 0) \
+    X(BFINE, "B fine", -100, 100, 0, 0, 0) \
+    X(BLEVEL, "B level", 0, 1, 0.5f, 0, 1) \
+    X(BUNI, "B unison", 1, 8, 1, 1, 0) \
+    X(BUDET, "B detune", 0, 1, 0.25f, 0, 1) \
+    X(BPAN, "B pan", -1, 1, 0, 0, 1) \
+    /* noise and pitch dive */ \
+    X(NOISE, "Noise", 0, 1, 0, 0, 1) \
+    X(NOISEHP, "Noise low cut", 20, 16000, 2000, 0, 1) \
+    X(NOISEW, "Noise width", 0, 1, 1, 0, 1) \
+    X(DIVE, "Pitch dive", -24, 24, 0, 0, 0) \
+    X(DIVET, "Dive time", 5, 2000, 120, 0, 0) \
     /* filter */ \
     X(FTYPE, "Filter", 0, 15, 0, 1, 0) \
     X(CUT, "Cutoff", 20, 20000, 20000, 0, 1) \

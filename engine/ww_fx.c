@@ -25,6 +25,7 @@ struct ww_fx_s {
     /* 2 */ float drv_x[2], drv_lp[2];
     /* 3 */ int16_t ch_buf[2][WW_CHORUS_LEN]; int ch_w; float ch_ph;
     /* 4 */ int16_t dl_buf[2][WW_DELAY_MAX]; int dl_w; float dl_time, dl_lp[2], dl_hp[2];
+          float dl_x[2][40]; int dl_xi, dl_ph; float dl_s[2][20]; int dl_si;     /* the 2x decimator and interpolator */
     /* 5 */ int16_t rv_buf[WW_RV_TOTAL]; int rv_off[WW_RV_LINES], rv_len[WW_RV_LINES], rv_w[WW_RV_LINES];
             float rv_lp[WW_RV_LINES], rv_ph; int16_t pre_buf[WW_PRE_LEN]; int pre_w; bq_t rv_hp; bqs_t rv_hps;
     /* 6 */ bq_t ds; bqs_t dss[2][16];
@@ -83,6 +84,19 @@ static void ring_put(int16_t *b, int len, int i, float v)
 {
     v *= 16384.f;
     b[i % len] = (int16_t)(v > 32767.f ? 32767.f : v < -32767.f ? -32767.f : v);
+}
+/* the half-band filter of the delay's 2x down and up sampling: 39 taps, the odd ones (offset 1, 3, ... 19), flat to
+ * 8.4 kHz within 0.001 dB, -81 dB from 13.7 kHz (remez); the even ones are 0 and the centre 0.5 */
+static const float HB[10] = {0.315646942f, -0.0983442775f, 0.0514583515f, -0.0297912802f, 0.0173409059f,
+                             -0.00970211815f, 0.0050437008f, -0.00234377017f, 0.000914687996f, -0.000265894405f};
+/* 4-point Hermite read, pos samples (fractional) into the ring */
+static inline float ring_get4(const int16_t *b, int len, float pos)
+{
+    int i = (int)pos; if ((float)i > pos) i--; const float f = pos - (float)i;
+    i = ((i % len) + len) % len;
+    const float xm = b[(i + len - 1) % len], x0 = b[i], x1 = b[(i + 1) % len], x2 = b[(i + 2) % len];
+    const float c1 = .5f * (x1 - xm), c2 = xm - 2.5f * x0 + 2.f * x1 - .5f * x2, c3 = .5f * (x2 - xm) + 1.5f * (x0 - x1);
+    return (((c3 * f + c2) * f + c1) * f + x0) * (1.f / 16384.f);
 }
 static inline float ring_get(const int16_t *b, int len, float pos)      /* pos samples back from w, fractional */
 {
@@ -220,33 +234,63 @@ void ww_fx_process(ww_fx_t *fx, const void *eng, float *L, float *R)
         }
     }
 
-    /* 4 delay: tempo synced, ping-pong, feedback darkened by Tone and cleaned under 150 Hz (mix ready) */
+    /* 4 delay: tempo synced, ping-pong, feedback darkened by Tone and cleaned under 150 Hz (mix ready). It runs at half
+     * the rate (half-band down and up sampling, echoes flat to 8.4 kHz) so 0.75 s fits in 66 KB; its delay time is held
+     * on a whole half-rate sample once it has settled, so the echoes are not softened by interpolation */
     const float dlmix = G(DLMIX);
     {
-        float t = ww_div_beats[(int)P(DLDIV)] * 60.f / P(TEMPO) * sr;
+        const float hsr = sr * .5f;
+        float t = ww_div_beats[(int)P(DLDIV)] * 60.f / P(TEMPO) * hsr - 19.f;      /* 19: the two half-band filters */
         if (t > WW_DELAY_MAX - 4) t = WW_DELAY_MAX - 4;
+        if (t < 2) t = 2;
+        t = (float)(int)(t + .5f);
         if (fx->dl_time <= 0) fx->dl_time = t;
-        const float lpk = coef(1000.f / (6.283185f * (1500.f + 14000.f * G(DLTONE))), sr), hpk = coef(1000.f / (6.283185f * 150.f), sr);
+        const float lpk = coef(1000.f / (6.283185f * (1500.f + 14000.f * G(DLTONE))), hsr), hpk = coef(1000.f / (6.283185f * 150.f), hsr);
         const float fb = G(DLFB);
         const int ping = P(DLPING) >= .5f;
+        const float in = dlmix > 1e-4f ? 1.f : 0.f;
         for (int i = 0; i < WW_BLOCK; i++) {
-            fx->dl_time += (t - fx->dl_time) * .0005f;        /* time changes slide, no clicks */
-            const float rl = ring_get(fx->dl_buf[0], WW_DELAY_MAX, (float)fx->dl_w - fx->dl_time);
-            const float rr = ring_get(fx->dl_buf[1], WW_DELAY_MAX, (float)fx->dl_w - fx->dl_time);
-            float fl = rl, fr = rr;
-            fx->dl_lp[0] += (fl - fx->dl_lp[0]) * lpk; fx->dl_lp[1] += (fr - fx->dl_lp[1]) * lpk;
-            fx->dl_hp[0] += (fx->dl_lp[0] - fx->dl_hp[0]) * hpk; fx->dl_hp[1] += (fx->dl_lp[1] - fx->dl_hp[1]) * hpk;
-            fl = fx->dl_lp[0] - fx->dl_hp[0]; fr = fx->dl_lp[1] - fx->dl_hp[1];
-            const float in = dlmix > 1e-4f ? 1.f : 0.f;
-            if (ping) {
-                ring_put(fx->dl_buf[0], WW_DELAY_MAX, fx->dl_w, (L[i] + R[i]) * .5f * in + fr * fb);
-                ring_put(fx->dl_buf[1], WW_DELAY_MAX, fx->dl_w, fl * fb);
+            /* into the decimator */
+            const int xi = fx->dl_xi = (fx->dl_xi + 1) % 40;
+            if (ping) { fx->dl_x[0][xi] = (L[i] + R[i]) * .5f * in; fx->dl_x[1][xi] = 0; }
+            else { fx->dl_x[0][xi] = L[i] * in; fx->dl_x[1][xi] = R[i] * in; }
+            float wl, wr;
+            fx->dl_ph ^= 1;
+            if (fx->dl_ph) {
+                /* a half-rate step: decimate, read, filter the feedback, write */
+                float xd[2];
+                for (int c = 0; c < 2; c++) {
+                    const float *x = fx->dl_x[c];
+                    float acc = .5f * x[(xi + 40 - 19) % 40];
+                    for (int k = 0; k < 10; k++) acc += HB[k] * (x[(xi + 40 - 19 - (2 * k + 1)) % 40] + x[(xi + 40 - 19 + (2 * k + 1)) % 40]);
+                    xd[c] = acc;
+                }
+                const float dd = t - fx->dl_time;
+                if (dd > .01f || dd < -.01f) fx->dl_time += dd * .001f; else fx->dl_time = t;   /* time changes slide, then hold */
+                const float rp = (float)fx->dl_w - fx->dl_time;
+                const float rl = ring_get4(fx->dl_buf[0], WW_DELAY_MAX, rp);
+                const float rr = ring_get4(fx->dl_buf[1], WW_DELAY_MAX, rp);
+                fx->dl_lp[0] += (rl - fx->dl_lp[0]) * lpk; fx->dl_lp[1] += (rr - fx->dl_lp[1]) * lpk;
+                fx->dl_hp[0] += (fx->dl_lp[0] - fx->dl_hp[0]) * hpk; fx->dl_hp[1] += (fx->dl_lp[1] - fx->dl_hp[1]) * hpk;
+                const float fl = fx->dl_lp[0] - fx->dl_hp[0], fr = fx->dl_lp[1] - fx->dl_hp[1];
+                if (ping) { ring_put(fx->dl_buf[0], WW_DELAY_MAX, fx->dl_w, xd[0] + fr * fb); ring_put(fx->dl_buf[1], WW_DELAY_MAX, fx->dl_w, fl * fb); }
+                else { ring_put(fx->dl_buf[0], WW_DELAY_MAX, fx->dl_w, xd[0] + fl * fb); ring_put(fx->dl_buf[1], WW_DELAY_MAX, fx->dl_w, xd[1] + fr * fb); }
+                fx->dl_w = (fx->dl_w + 1) % WW_DELAY_MAX;
+                /* out through the interpolator: the odd taps */
+                const int si = fx->dl_si = (fx->dl_si + 1) % 20;
+                fx->dl_s[0][si] = rl; fx->dl_s[1][si] = rr;
+                float yo[2];
+                for (int c = 0; c < 2; c++) {
+                    const float *sh = fx->dl_s[c];
+                    float acc = 0;
+                    for (int k = 1; k <= 10; k++) acc += HB[k - 1] * (sh[(si + 20 - 9 - k) % 20] + sh[(si + 20 - 10 + k) % 20]);
+                    yo[c] = 2.f * acc;
+                }
+                wl = yo[0]; wr = yo[1];
             } else {
-                ring_put(fx->dl_buf[0], WW_DELAY_MAX, fx->dl_w, L[i] * in + fl * fb);
-                ring_put(fx->dl_buf[1], WW_DELAY_MAX, fx->dl_w, R[i] * in + fr * fb);
+                wl = fx->dl_s[0][(fx->dl_si + 20 - 9) % 20]; wr = fx->dl_s[1][(fx->dl_si + 20 - 9) % 20];
             }
-            L[i] += rl * dlmix; R[i] += rr * dlmix;
-            fx->dl_w = (fx->dl_w + 1) % WW_DELAY_MAX;
+            L[i] += wl * dlmix; R[i] += wr * dlmix;
         }
     }
 

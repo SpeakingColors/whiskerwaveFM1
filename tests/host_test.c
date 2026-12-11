@@ -291,10 +291,41 @@ static void test_fx_safe(void)
     free(l);
 }
 
+
+/* ---- every parameter at random, many times: never a bad sample, never over the ceiling */
+static void test_fuzz(void)
+{
+    uint32_t seed = 12345; int bad = 0, over = 0, runs = 0; double worst = 0;
+    for (int run = 0; run < 400; run++) {
+        ww_init(&E, SR);
+        for (int i = 0; i < WW_NPARAMS; i++) {
+            seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+            const ww_param_info_t *pi = &ww_param_info[i];
+            float u = (float)(seed >> 8) / 16777216.f;
+            if (run % 4 == 0) u = u < .5f ? 0.f : 1.f;          /* every fourth run: the extremes */
+            ww_set_param(&E, i, pi->lo + u * (pi->hi - pi->lo));
+        }
+        ww_set_param(&E, WW_P_MASTER, 0); ww_set_param(&E, WW_P_ARP, (run & 1) ? 1.f : 0.f);
+        const float ceil_g = powf(10.f, E.p[WW_P_CEIL] / 20.f);
+        settle();
+        for (int k = 0; k < 4; k++) ww_note_on(&E, 30 + (int)(seed % 60u) + k * 7, 1);
+        float *r = malloc(sizeof(float) * 22080), *l = malloc(sizeof(float) * 22080);
+        for (int i = 0; i < 22050; i += WW_BLOCK) { ww_render_f(&E, l + i, r + i, WW_BLOCK); ww_service(&E); }
+        for (int i = 0; i < 22050; i++) {
+            if (!isfinite(l[i]) || !isfinite(r[i])) bad++;
+            else { const double a = fabs(l[i]) > fabs(r[i]) ? fabs(l[i]) : fabs(r[i]); if (a > ceil_g * 1.0001) over++; if (a > worst) worst = a; }
+        }
+        for (int k = 0; k < 4; k++) ww_note_off(&E, 30 + (int)(seed % 60u) + k * 7);
+        free(l); free(r); runs++;
+    }
+    printf("fuzz: %d runs with every parameter at random (a quarter at the extremes): %d bad samples, %d over the ceiling, peak %.3f\n", runs, bad, over, worst);
+    CHECK(bad == 0 && over == 0, "fuzz: %d bad, %d over the ceiling", bad, over);
+}
+
 static void test_ram(void)
 {
-    const unsigned eng = (unsigned)sizeof(ww_engine_t), fx = ww_fx_ram_bytes(), tab = (unsigned)sizeof ww_ram;
-    printf("RAM: built table %u, FX %u, engine %u: %u bytes (%.0f KiB); the FM-1 app has about 432 KiB\n", tab, fx, eng, tab + fx + eng, (tab + fx + eng) / 1024.0);
+    const unsigned eng = (unsigned)sizeof(ww_engine_t), fx = ww_fx_ram_bytes(), tab = (unsigned)sizeof ww_ram + (unsigned)sizeof ww_bram;
+    printf("RAM: built tables (A, and B's two frames) %u, FX %u, engine %u: %u bytes (%.0f KiB); the FM-1 app has about 432 KiB\n", tab, fx, eng, tab + fx + eng, (tab + fx + eng) / 1024.0);
     CHECK(tab + fx + eng < 420u * 1024u, "RAM %u bytes", tab + fx + eng);
 }
 
@@ -383,6 +414,7 @@ int main(int argc, char **argv)
     test_arp();
     test_delay();
     test_fx_safe();
+    test_fuzz();
     test_ram();
     test_speed();
     test_speed_all();

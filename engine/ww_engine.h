@@ -20,7 +20,12 @@
 #define WW_BLOCK 32
 #define WW_MAX_VOICES 8              /* notes at once (the Voices setting can lower it) */
 #define WW_SLOTS (WW_MAX_VOICES + 4) /* spare slots for voices fading out */
-#define WW_MAX_UNI 8                 /* unison voices per note */
+#define WW_MAX_UNI 16                /* unison voices of oscillator A per note */
+#define WW_MAX_UNIB 8                /* unison voices of oscillator B per note */
+#define WW_MAX_OSC (WW_MAX_UNI + WW_MAX_UNIB)
+#ifndef WW_OSC_BUDGET
+#define WW_OSC_BUDGET 96             /* oscillator voices at once over all notes (set from the device measurement) */
+#endif
 #define WW_FADE_MS 6.f
 #define WW_GLIDE_MS 15.f
 #define WW_WHEEL_MS 8.f
@@ -47,13 +52,17 @@ typedef struct {
     float amp, fade, fade_step;      /* this block's start values; reached per sample */
     float pos;                       /* wave position at the last block's end (with modulation) */
     float pan;
-    uint32_t ph[WW_MAX_UNI], inc[WW_MAX_UNI];
-    uint32_t sph[WW_MAX_UNI], sinc[WW_MAX_UNI];   /* sync: the slave phases */
-    float gl[WW_MAX_UNI], gr[WW_MAX_UNI];
-    float wx[WW_MAX_UNI], pend[WW_MAX_UNI];       /* warp: ADAA input memory; sync: the held sample */
+    uint32_t ph[WW_MAX_OSC], inc[WW_MAX_OSC];      /* A's unison voices first, then B's */
+    uint32_t sph[WW_MAX_OSC], sinc[WW_MAX_OSC];   /* sync: the slave phases */
+    float gl[WW_MAX_OSC], gr[WW_MAX_OSC];
+    float wx[WW_MAX_OSC], pend[WW_MAX_OSC];       /* warp: ADAA input memory; sync: the held sample */
     uint32_t subph;
     float sub_amp;
-    int nu, level;
+    int nu, nb, level, levelb;       /* this block's voices of A and B, their table levels */
+    int capa, capb;                  /* the most voices this note may use (the CPU budget, set at note on) */
+    float dive_ms;                   /* time since note on, for the pitch dive */
+    uint32_t nseed;                  /* noise */
+    float nz_x[2], nz_y[2];
     float warp;                      /* this block's warp amount */
     float hp_z[4];                   /* JP Super's high-pass */
     ww_filter_t filt;
@@ -80,6 +89,8 @@ typedef struct {
     uint32_t clock, rng;
     int table_have, table_want, build_ready;   /* a table change: fade out, ww_service builds it, fade in */
     float tgain;                     /* the output's fade for table changes */
+    int b_tab[2]; float b_pos[2];    /* oscillator B: what each of its two frame buffers holds */
+    int b_side; float b_w;           /* the buffer B fades to, and how far it is (0 = buffer 0, 1 = buffer 1) */
     ww_lfo_t glfo[2];                /* the free-running LFOs (when a LFO does not restart per note) */
     int mono_stack[16], nmono;       /* mono and legato: keys held, last played on top */
     int keys_down[16], nkeys;        /* keys the player holds (for the arp's latch) */

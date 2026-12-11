@@ -46,45 +46,66 @@ static void ifft(int n)
     }
 }
 
-void ww_table_build(int ti)
+static void cs_init(void)
 {
     if (!cs_ready) {
         for (int i = 0; i <= WW_LEV_CAP / 4; i++) cs[i] = ww_cos_q(1.5707963268f * (float)i / (WW_LEV_CAP / 4));
         cs_ready = 1;
     }
-    if (ti < 0) ti = 0;
-    if (ti >= ww_num_tables) ti = ww_num_tables - 1;
-    const ww_table_t *t = &ww_tables[ti];
+}
+
+/* one frame of table t at frame position fp (0..31, fractional: the spectra of the frames around it crossfaded),
+ * every level, into dst (WW_FRAME_STRIDE samples) */
+static void frame_build(const ww_table_t *t, float fp, int16_t *dst)
+{
     const float to_q = 32767.f / ww_wt_peak;
-    for (int f = 0; f < WW_FRAMES; f++) {
-        /* the stored frames around f and the crossfade between them */
-        int j = 0;
-        while (j + 1 < t->nkeys && t->key[j + 1] <= f) j++;
-        const int k0 = t->key[j], k1 = t->key[j + 1 < t->nkeys ? j + 1 : j];
-        const float w = k1 > k0 ? (float)(f - k0) / (float)(k1 - k0) : 0.f;
-        const int16_t *A = ww_spec + t->off + (uint32_t)j * WW_NH * 2;
-        const int16_t *B = ww_spec + t->off + (uint32_t)(j + 1 < t->nkeys ? j + 1 : j) * WW_NH * 2;
-        int16_t *dst = ww_ram + (uint32_t)f * WW_FRAME_STRIDE;
-        for (int l = 0; l < WW_NLEV; l++) {
-            const int n = ww_lev_size[l], h = WW_NH >> l, t0 = (int)(h * 0.7f);
-            for (int i = 0; i < n; i++) re_[i] = im_[i] = 0;
-            for (int k = 1; k <= h && k < n / 2; k++) {
-                float g = 1.f;
-                if (t->taper && k > t0) g = 0.5f + 0.5f * cos_cap((int)((float)WW_LEV_CAP * 0.5f * (float)(k - t0) / (float)(h + 1 - t0)));
-                const float ar = (A[2 * (k - 1)] + (B[2 * (k - 1)] - A[2 * (k - 1)]) * w) * ww_spec_scale * g;
-                const float ai = (A[2 * (k - 1) + 1] + (B[2 * (k - 1) + 1] - A[2 * (k - 1) + 1]) * w) * ww_spec_scale * g;
-                /* a real wave from its harmonics: half the amplitude on bin k, its mirror on n - k */
-                re_[k] = 0.5f * ar; im_[k] = 0.5f * ai;
-                re_[n - k] = 0.5f * ar; im_[n - k] = -0.5f * ai;
-            }
-            ifft(n);
-            int16_t *o = dst + ww_lev_off[l];
-            for (int i = 0; i < n; i++) {
-                float v = re_[i] * to_q;
-                v = v > 32767.f ? 32767.f : v < -32767.f ? -32767.f : v;
-                o[i] = (int16_t)(v < 0 ? v - 0.5f : v + 0.5f);
-            }
-            o[-1] = o[n - 1]; o[n] = o[0]; o[n + 1] = o[1];
+    /* the stored frames around fp and the crossfade between them */
+    int j = 0;
+    while (j + 1 < t->nkeys && (float)t->key[j + 1] <= fp) j++;
+    const int k0 = t->key[j], k1 = t->key[j + 1 < t->nkeys ? j + 1 : j];
+    float w = k1 > k0 ? (fp - (float)k0) / (float)(k1 - k0) : 0.f;
+    if (w < 0) w = 0;
+    if (w > 1) w = 1;
+    const int16_t *A = ww_spec + t->off + (uint32_t)j * WW_NH * 2;
+    const int16_t *B = ww_spec + t->off + (uint32_t)(j + 1 < t->nkeys ? j + 1 : j) * WW_NH * 2;
+    for (int l = 0; l < WW_NLEV; l++) {
+        const int n = ww_lev_size[l], h = WW_NH >> l, t0 = (int)((float)h * 0.7f);
+        for (int i = 0; i < n; i++) re_[i] = im_[i] = 0;
+        for (int k = 1; k <= h && k < n / 2; k++) {
+            float g = 1.f;
+            if (t->taper && k > t0) g = 0.5f + 0.5f * cos_cap((int)((float)WW_LEV_CAP * 0.5f * (float)(k - t0) / (float)(h + 1 - t0)));
+            const float ar = ((float)A[2 * (k - 1)] + (float)(B[2 * (k - 1)] - A[2 * (k - 1)]) * w) * ww_spec_scale * g;
+            const float ai = ((float)A[2 * (k - 1) + 1] + (float)(B[2 * (k - 1) + 1] - A[2 * (k - 1) + 1]) * w) * ww_spec_scale * g;
+            /* a real wave from its harmonics: half the amplitude on bin k, its mirror on n - k */
+            re_[k] = 0.5f * ar; im_[k] = 0.5f * ai;
+            re_[n - k] = 0.5f * ar; im_[n - k] = -0.5f * ai;
         }
+        ifft(n);
+        int16_t *o = dst + ww_lev_off[l];
+        for (int i = 0; i < n; i++) {
+            float v = re_[i] * to_q;
+            v = v > 32767.f ? 32767.f : v < -32767.f ? -32767.f : v;
+            o[i] = (int16_t)(v < 0 ? v - 0.5f : v + 0.5f);
+        }
+        o[-1] = o[n - 1]; o[n] = o[0]; o[n + 1] = o[1];
     }
+}
+
+static int clamp_table(int ti) { return ti < 0 ? 0 : ti >= ww_num_tables ? ww_num_tables - 1 : ti; }
+
+void ww_table_build(int ti)
+{
+    cs_init();
+    const ww_table_t *t = &ww_tables[clamp_table(ti)];
+    for (int f = 0; f < WW_FRAMES; f++) frame_build(t, (float)f, ww_ram + (uint32_t)f * WW_FRAME_STRIDE);
+}
+
+int16_t ww_bram[2][WW_FRAME_STRIDE];
+
+void ww_frame_build(int ti, float pos, int side)
+{
+    cs_init();
+    if (pos < 0) pos = 0;
+    if (pos > 1) pos = 1;
+    frame_build(&ww_tables[clamp_table(ti)], pos * (WW_FRAMES - 1), ww_bram[side & 1]);
 }

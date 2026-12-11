@@ -39,4 +39,8 @@ extern int16_t ww_ram[WW_RAM_SAMPLES];
 /* builds table t into ww_ram (all 32 frames, every level): a few ms of float work, off the audio path */
 void ww_table_build(int t);
 
+/* oscillator B: one frame of table t at position pos (0..1), every level, into one of two buffers (they crossfade) */
+extern int16_t ww_bram[2][WW_FRAME_STRIDE];
+void ww_frame_build(int t, float pos, int side);
+
 #endif

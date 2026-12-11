@@ -200,13 +200,21 @@ void ww_init(ww_engine_t *e, float sr)
     for (int i = 0; i < WW_SLOTS; i++) { ww_filter_reset(&e->v[i].filt); e->v[i].lfo[0].seed = 0x51ED27u + i; e->v[i].lfo[1].seed = 0x2468ACEu + i; }
     ww_table_build(0);
     e->table_have = e->table_want = 0; e->tgain = 1;
+    ww_frame_build(0, 0, 0); e->b_tab[0] = 0; e->b_pos[0] = 0; e->b_tab[1] = -1; e->b_pos[1] = -1; e->b_side = 0; e->b_w = 0;
     e->fx = ww_fx_instance();
     ww_fx_init(e->fx, sr);
     e->last_pitch = -1;
 }
 
+static float bpos_q(float p) { return (float)(int)(p * 124.f + .5f) / 124.f; }   /* B's position in quarter frames */
 void ww_service(ww_engine_t *e)
 {
+    /* oscillator B: once a crossfade has finished, build what the knobs ask into the other buffer and fade to it */
+    const int bt = (int)P(BTABLE); const float bp = bpos_q(P(BPOS));
+    if (e->b_w == (float)e->b_side && (e->b_tab[e->b_side] != bt || e->b_pos[e->b_side] != bp)) {
+        const int o = 1 - e->b_side;
+        ww_frame_build(bt, bp, o); e->b_tab[o] = bt; e->b_pos[o] = bp; e->b_side = o;
+    }
     if (!e->build_ready) return;
     const int want = e->table_want;
     ww_table_build(want);
@@ -277,11 +285,23 @@ static ww_voice_t *voice_start(ww_engine_t *e, int note, float vel, float start)
     v->hp_z[0] = v->hp_z[1] = v->hp_z[2] = v->hp_z[3] = 0;
     ww_filter_reset(&v->filt);
     const float rnd = P(RND);
-    for (int u = 0; u < WW_MAX_UNI; u++) {
+    for (int u = 0; u < WW_MAX_OSC; u++) {
         v->ph[u] = (uint32_t)((float)(rnd32(&e->rng) >> 8) * rnd) << 8;
         v->sph[u] = 0; v->wx[u] = 0; v->pend[u] = 0;
     }
     v->subph = 0;
+    v->dive_ms = 0;
+    v->nseed = rnd32(&e->rng) | 1u; v->nz_x[0] = v->nz_x[1] = v->nz_y[0] = v->nz_y[1] = 0;
+    /* the CPU budget: this note gets what the other notes leave, A and B in proportion, at least one voice each */
+    {
+        int used = 0;
+        for (int i = 0; i < WW_SLOTS; i++) if (&e->v[i] != v && e->v[i].state) used += e->v[i].nu + e->v[i].nb;
+        const int ra = (int)P(UNI), rb = P(BON) >= .5f ? (int)P(BUNI) : 0, req = ra + rb;
+        int avail = WW_OSC_BUDGET - used; if (avail < 1 + (rb > 0)) avail = 1 + (rb > 0);
+        if (req <= avail) { v->capa = ra; v->capb = rb; }
+        else { v->capa = ra * avail / req; if (v->capa < 1) v->capa = 1; v->capb = rb ? avail - v->capa : 0; if (rb && v->capb < 1) v->capb = 1; if (v->capb > rb) v->capb = rb; }
+    }
+    v->nu = 0; v->nb = 0;
     for (int k = 0; k < 2; k++) {
         const int retrig = (int)(k ? P(L2RETRIG) : P(L1RETRIG));
         if (retrig) { v->lfo[k].ph = 0; v->lrate[k] = 0; v->lfo[k].fade = 0; v->lfo[k].a = rnd_bi(&v->lfo[k].seed); v->lfo[k].b = rnd_bi(&v->lfo[k].seed); }
@@ -434,46 +454,51 @@ static void arp_block(ww_engine_t *e, float beats)
 }
 
 /* ------------------------------------------------------------------ unison (the plugin's laws) */
-static void voice_unison(ww_engine_t *e, ww_voice_t *v, float base, float ud, float ub, float usp, float pan, float warpf)
+/* one oscillator layer's unison: phase increments, pans and gains of voices u0..u0+nu-1; returns the fastest frequency */
+static float layer_unison(ww_engine_t *e, ww_voice_t *v, int u0, int nu, float base, float ud, float ub, float usp, float pan, float level, float warpf)
 {
     static const int sm3[8] = {0, -12, 12, 0, 12, -12, 0, 12}, sm4[8] = {0, 7, 12, 0, 7, 12, 0, 7}, sm5[8] = {0, 3, 7, 12, 0, 3, 7, 12};
-    const int nu = (int)P(UNI), us = (int)P(UMODE);
+    const int us = (int)P(UMODE);
     const float maxc = ww_pow(ud, 1.6f) * 120.f;
     float gg[WW_MAX_UNI], pl[WW_MAX_UNI], gsum = 0, fmax = 0;
-    for (int u = 0; u < nu; u++) {
-        const float xx = nu > 1 ? ((float)u / (nu - 1)) * 2 - 1 : 0;
+    for (int k = 0; k < nu; k++) {
+        const float xx = nu > 1 ? ((float)k / (float)(nu - 1)) * 2 - 1 : 0;
         float cents = 0, semi = 0, gain = 1;
         if (us == 0) cents = xx * maxc;
-        else if (us == 1) { const float ax = xx < 0 ? -xx : xx; cents = (xx > 0 ? 1 : xx < 0 ? -1 : 0) * ww_pow(ax, 1.35f) * maxc; gain = ax > .01f ? .15f + .85f * ub : 1; }
+        else if (us == 1) { const float ax = xx < 0 ? -xx : xx; cents = (xx > 0 ? 1.f : xx < 0 ? -1.f : 0.f) * ww_pow(ax, 1.35f) * maxc; gain = ax > .01f ? .15f + .85f * ub : 1; }
         else if (us == 2) {
-            if (u > 0 && nu > 1) {
-                const float sx = nu > 2 ? (u - 1.f) / (nu - 2) * 5 : 2.5f; int i = (int)sx; if (i > 4) i = 4;
-                const float f = sx - i, off = JPOFF[i] + (JPOFF[i + 1] - JPOFF[i]) * f;
+            if (k > 0 && nu > 1) {
+                const float sx = nu > 2 ? ((float)k - 1.f) / (float)(nu - 2) * 5 : 2.5f; int i = (int)sx; if (i > 4) i = 4;
+                const float f = sx - (float)i, off = JPOFF[i] + (JPOFF[i + 1] - JPOFF[i]) * f;
                 float r = 1 + jp_curve(ud) * off; if (r < .5f) r = .5f;
                 cents = 1200.f * ww_log2(r); gain = jp_side(ub) / jp_cen(ub);
             }
         }
-        else if (us == 3) { semi = (float)sm3[u & 7]; cents = (u % 2 ? -1 : 1) * maxc * .12f; }
-        else if (us == 4) { semi = (float)sm4[u & 7]; cents = (u % 2 ? -1 : 1) * maxc * .12f; }
-        else { semi = (float)sm5[u & 7]; cents = (u % 2 ? -1 : 1) * maxc * .12f; }
+        else if (us == 3) { semi = (float)sm3[k & 7]; cents = (k % 2 ? -1.f : 1.f) * maxc * .12f; }
+        else if (us == 4) { semi = (float)sm4[k & 7]; cents = (k % 2 ? -1.f : 1.f) * maxc * .12f; }
+        else { semi = (float)sm5[k & 7]; cents = (k % 2 ? -1.f : 1.f) * maxc * .12f; }
         const float f = ww_mtof(base + semi + cents * .01f);
         if (f > fmax) fmax = f;
         float inc = f / e->sr; if (inc > 0.49f) inc = 0.49f;
-        v->inc[u] = (uint32_t)(inc * 4294967296.0f);
+        v->inc[u0 + k] = (uint32_t)(inc * 4294967296.0f);
         float sinc = inc * (1.f + 7.f * warpf); if (sinc > 0.49f) sinc = 0.49f;
-        v->sinc[u] = (uint32_t)(sinc * 4294967296.0f);
-        gg[u] = gain; gsum += gain * gain;
-        const float xp = us == 2 ? (u == 0 || nu < 2 ? 0 : (nu > 2 ? ((u - 1.f) / (nu - 2)) * 2 - 1 : 0)) : xx;
-        pl[u] = ww_clampf(.5f + (ww_clampf(xp * usp + pan, -1, 1) * .5f) * 0.999f, 0, 1);
+        v->sinc[u0 + k] = (uint32_t)(sinc * 4294967296.0f);
+        gg[k] = gain; gsum += gain * gain;
+        const float xp = us == 2 ? (k == 0 || nu < 2 ? 0 : (nu > 2 ? (((float)k - 1.f) / (float)(nu - 2)) * 2 - 1 : 0)) : xx;
+        pl[k] = ww_clampf(.5f + (ww_clampf(xp * usp + pan, -1, 1) * .5f) * 0.999f, 0, 1);
     }
-    const float nrm = 1.f / (gsum > 0 ? ww_exp2(0.5f * ww_log2(gsum)) : 1.f);
-    for (int u = 0; u < nu; u++) {
-        const float a = pl[u] * 1.5707963268f;
-        v->gl[u] = ww_cos_q(a) * gg[u] * nrm;
-        v->gr[u] = ww_sin_q(a) * gg[u] * nrm;
+    const float nrm = level / (gsum > 0 ? ww_exp2(0.5f * ww_log2(gsum)) : 1.f);
+    for (int k = 0; k < nu; k++) {
+        const float a = pl[k] * 1.5707963268f;
+        v->gl[u0 + k] = ww_cos_q(a) * gg[k] * nrm;
+        v->gr[u0 + k] = ww_sin_q(a) * gg[k] * nrm;
     }
-    v->nu = nu;
-    /* the table level: harmonics under Nyquist for the fastest voice, and for the sync slave or the bend's steepest part */
+    return fmax;
+}
+
+/* the table level: harmonics under Nyquist for the fastest voice, and for the sync slave or the bend's steepest part */
+static int table_level(const ww_engine_t *e, float fmax, float warpf)
+{
     const int warp = (int)P(WARP);
     float speed = 1.f;
     if (warp == 3) speed = 1.f + 7.f * warpf;
@@ -482,7 +507,20 @@ static void voice_unison(ww_engine_t *e, ww_voice_t *v, float base, float ud, fl
     const float maxh = e->sr * 0.5f / ((fmax > 1 ? fmax : 1) * speed);
     int lev = 0;
     while (lev < WW_NLEV - 1 && (float)(256 >> lev) > maxh) lev++;
-    v->level = lev;
+    return lev;
+}
+
+/* both layers; na, nb: the voices this block (inside the budget) */
+static void voice_unison(ww_engine_t *e, ww_voice_t *v, int na, int nb, float pitch, float ud, float ub, float usp, float pan, float warpf, float budb)
+{
+    const float fa = layer_unison(e, v, 0, na, pitch, ud, ub, usp, pan, 1.f, warpf);
+    v->nu = na; v->level = table_level(e, fa, warpf);
+    v->nb = nb;
+    if (nb > 0) {
+        const float pb = pitch + P(BOCT) * 12 + P(BSEMI) + P(BFINE) * .01f;
+        const float fb = layer_unison(e, v, na, nb, pb, budb, ub, usp, ww_clampf(pan + G(BPAN), -1, 1), G(BLEVEL) / (G(LEVEL) > .001f ? G(LEVEL) : .001f), warpf);
+        v->levelb = table_level(e, fb, warpf);
+    }
 }
 
 /* ------------------------------------------------------------------ the table read */
@@ -514,6 +552,74 @@ static float adaa(float x, float *xp, float (*f)(float), float (*F)(float))
 }
 
 /* ------------------------------------------------------------------ render */
+/* one layer's frames and table level for this block */
+typedef struct { const int16_t *A, *B; int sh, fsh; int32_t w, dw; } osc_layer_t;
+static void layer_frames(osc_layer_t *L, float pos0, float pos1, int lev)
+{
+    const float fi0 = pos0 * (WW_FRAMES - 1), fi1 = pos1 * (WW_FRAMES - 1);
+    int f1 = (int)fi1; if (f1 > WW_FRAMES - 2) f1 = WW_FRAMES - 2;
+    int32_t w1 = (int32_t)((fi1 - (float)f1) * 32767.f), w0 = (int32_t)((fi0 - (float)f1) * 32767.f);
+    if (w0 < 0 || w0 > 32767) w0 = w1;
+    L->w = w0; L->dw = (w1 - w0) / WW_BLOCK;
+    const int16_t *fr0 = ww_ram + (uint32_t)f1 * WW_FRAME_STRIDE, *fr1 = fr0 + WW_FRAME_STRIDE;
+    const int size = ww_lev_size[lev];
+    int bits = 0; while ((1 << bits) < size) bits++;
+    L->sh = 32 - bits; L->fsh = 17 - bits;
+    L->A = fr0 + ww_lev_off[lev]; L->B = fr1 + ww_lev_off[lev];
+}
+
+/* oscillator B: its two frame buffers, crossfaded by w */
+static void layer_bframes(osc_layer_t *L, float w0, float w1, int lev)
+{
+    const int32_t a = (int32_t)(w0 * 32767.f), b = (int32_t)(w1 * 32767.f);
+    L->w = a; L->dw = (b - a) / WW_BLOCK;
+    const int size = ww_lev_size[lev];
+    int bits = 0; while ((1 << bits) < size) bits++;
+    L->sh = 32 - bits; L->fsh = 17 - bits;
+    L->A = ww_bram[0] + ww_lev_off[lev]; L->B = ww_bram[1] + ww_lev_off[lev];
+}
+
+typedef struct { int warp; float g, mk; uint32_t pwd; float bm, og; } osc_warp_t;
+
+/* one unison voice's next sample, warped */
+static inline float osc_sample(ww_voice_t *v, int u, const osc_layer_t *L, const osc_warp_t *W)
+{
+    const int16_t *A = L->A, *B = L->B; const int sh = L->sh, fsh = L->fsh; const int32_t w = L->w;
+    const uint32_t p = v->ph[u] += v->inc[u];
+    float y;
+    switch (W->warp) {
+    case 1: {                                   /* bend: the wave's middle moves */
+        const float x = (float)p * 2.3283064e-10f;
+        const float m = x < W->bm ? x * (.5f / W->bm) : .5f + (x - W->bm) * (.5f / (1 - W->bm));
+        y = hread(A, B, (uint32_t)(m * 4294967040.0f), sh, fsh, w);
+        break; }
+    case 2:                                     /* PWM: the wave minus itself, shifted */
+        y = (hread(A, B, p, sh, fsh, w) - hread(A, B, p + W->pwd, sh, fsh, w)) * .5f;
+        break;
+    case 3: {                                   /* sync: a faster slave restarted by the note, with polyBLEP */
+        const uint32_t sp_prev = v->sph[u];
+        if (p < v->inc[u]) {                    /* the master wrapped inside this sample */
+            const float x = (float)p / (float)v->inc[u];
+            const float before = hread(A, B, sp_prev + (uint32_t)((1 - x) * (float)v->sinc[u]), sh, fsh, w);
+            const float after = hread(A, B, 0, sh, fsh, w);
+            const float h = after - before;
+            v->sph[u] = (uint32_t)(x * (float)v->sinc[u]);
+            v->pend[u] += h * .5f * x * x;
+            y = hread(A, B, v->sph[u], sh, fsh, w) + h * .5f * (2 * x - x * x - 1);
+        } else {
+            v->sph[u] += v->sinc[u];
+            y = hread(A, B, v->sph[u], sh, fsh, w);
+        }
+        const float out = v->pend[u];          /* one sample late, so the step before can be fixed */
+        v->pend[u] = y; y = out;
+        break; }
+    default: y = hread(A, B, p, sh, fsh, w);
+    }
+    if (W->warp == 4) y = adaa(y * W->og * W->g * 2.f, &v->wx[u], fold_f, fold_F) * W->mk / (W->og * 2.f);
+    else if (W->warp == 5) y = adaa(y * W->og * W->g * 2.f, &v->wx[u], clip_f, clip_F) * W->mk / (W->og * 2.f);
+    return y;
+}
+
 static void render_block(ww_engine_t *e, float *L, float *R)
 {
     const float dt = WW_BLOCK / e->sr;
@@ -538,6 +644,12 @@ static void render_block(ww_engine_t *e, float *L, float *R)
     const int warp = (int)P(WARP), ftype = (int)P(FTYPE);
     const float glide_ms = P(GLIDE);
 
+    /* oscillator B's buffer crossfade (10 ms) */
+    const float bw0 = e->b_w;
+    { const float st = WW_BLOCK / (0.010f * e->sr); if (e->b_w < (float)e->b_side) { e->b_w += st; if (e->b_w > 1) e->b_w = 1; } else if (e->b_w > (float)e->b_side) { e->b_w -= st; if (e->b_w < 0) e->b_w = 0; } }
+    const float bw1 = e->b_w;
+    int osc_total = 0;                                  /* oscillator voices now, against WW_OSC_BUDGET */
+    for (int vi = 0; vi < WW_SLOTS; vi++) if (e->v[vi].state) osc_total += (e->v[vi].nu > e->v[vi].capa ? e->v[vi].nu : e->v[vi].capa) + (e->v[vi].nb > e->v[vi].capb ? e->v[vi].nb : e->v[vi].capb);
     for (int vi = 0; vi < WW_SLOTS; vi++) {
         ww_voice_t *v = &e->v[vi];
         if (!v->state) continue;
@@ -568,8 +680,14 @@ static void render_block(ww_engine_t *e, float *L, float *R)
             }
         }
         const float pitch = v->pitch + base_shift + d[1] * 24.f;
+        v->dive_ms += dt * 1000.f;
+        const float dive = P(DIVE) != 0 ? P(DIVE) * ww_exp(-v->dive_ms / P(DIVET) * 3.f) : 0.f;
         const float warpf = ww_clampf(G(WAMT) + d[8], 0, 1);
-        voice_unison(e, v, pitch, ww_clampf(G(UDET) + d[7], 0, 1), G(UBLEND), G(USPREAD), ww_clampf(d[6], -1, 1), warpf);
+        /* voices this block: what the knobs ask, capped by the note's budget; growth only while the budget has room */
+        int na = (int)P(UNI), nb = P(BON) >= .5f ? (int)P(BUNI) : 0;
+        if (na > v->capa) { const int grow = na - (v->nu > v->capa ? v->nu : v->capa); if (grow > 0 && osc_total + grow <= WW_OSC_BUDGET) { v->capa += grow; osc_total += grow; } if (na > v->capa) na = v->capa; }
+        if (nb > v->capb) { const int grow = nb - (v->nb > v->capb ? v->nb : v->capb); if (grow > 0 && osc_total + grow <= WW_OSC_BUDGET) { v->capb += grow; osc_total += grow; } if (nb > v->capb) nb = v->capb; }
+        voice_unison(e, v, na, nb, pitch + dive, ww_clampf(G(UDET) + d[7], 0, 1), G(UBLEND), G(USPREAD), ww_clampf(d[6], -1, 1), warpf, ww_clampf(G(BUDET) + d[7], 0, 1));
         /* amp at the block's end: envelope, velocity, matrix level; reached sample by sample */
         const float vs = P(VELSENS);
         float amp = ev * ((1 - vs) + vs * v->vel) * ww_clampf(1 + d[5], 0, 2);
@@ -579,28 +697,21 @@ static void render_block(ww_engine_t *e, float *L, float *R)
             const float oct = P(KTRK) * (pitch - 60.f) / 12.f + P(FENV) * e2 * 8.f + P(FVEL) * (v->vel - 1.f) * 3.f + d[3] * 6.f;
             ww_filter_set(&v->filt, ftype, G(CUT) * ww_exp2(oct), ww_clampf(G(RES) + d[4], 0, 1), G(FDRIVE), G(FSHAPE), e->sr);
         }
-        /* the wave position: from the last block's end to this one's, per sample */
-        const float pos1 = ww_clampf(G(POS) + d[2], 0, 1), pos0 = v->pos;
-        v->pos = pos1;
-        const float fi0 = pos0 * (WW_FRAMES - 1), fi1 = pos1 * (WW_FRAMES - 1);
-        int f1 = (int)fi1; if (f1 > WW_FRAMES - 2) f1 = WW_FRAMES - 2;
-        int32_t w1 = (int32_t)((fi1 - f1) * 32767.f), w0 = (int32_t)((fi0 - f1) * 32767.f);
-        if (w0 < 0 || w0 > 32767) w0 = w1;
-        const int32_t dw = (w1 - w0) / WW_BLOCK;
-        const int16_t *fr0 = ww_ram + (uint32_t)f1 * WW_FRAME_STRIDE, *fr1 = fr0 + WW_FRAME_STRIDE;
-        const int lev = v->level, size = ww_lev_size[lev];
-        int bits = 0; while ((1 << bits) < size) bits++;
-        const int sh = 32 - bits, fsh = 17 - bits;
-        const int16_t *A = fr0 + ww_lev_off[lev], *B = fr1 + ww_lev_off[lev];
-        const int nu = v->nu;
-        /* the oscillator's level in the plugin's units: tables back to 1.0, osc level, the plugin's 0.5 */
+        /* the wave positions of A and B: from the last block's end to this one's, per sample */
+        osc_layer_t LA, LB;
+        layer_frames(&LA, v->pos, ww_clampf(G(POS) + d[2], 0, 1), v->level);
+        v->pos = ww_clampf(G(POS) + d[2], 0, 1);
+        if (nb > 0) layer_bframes(&LB, bw0, bw1, v->levelb);
+        const int nu = v->nu, nt = v->nu + v->nb;
+        /* the oscillators' level in the plugin's units: tables back to 1.0, osc level, the plugin's 0.5 */
         const float og = ww_wt_peak / 32768.f * G(LEVEL) * .5f;
         /* sub: a sine an octave down, centre */
         const float sub = ww_clampf(G(SUB) + d[11], 0, 1) * G(LEVEL) * .5f * .7071f;
         const uint32_t subinc = (uint32_t)(ww_clampf(ww_mtof(pitch - 12.f) / e->sr, 0, .49f) * 4294967296.0f);
-        const float g = 1.f + 7.f * warpf, mk = 1.f / (1.f + .6f * warpf);
-        const uint32_t pwd = (uint32_t)((0.5f - 0.48f * warpf) * 4294967296.0f);
-        const float bm = .5f + .45f * warpf;
+        /* noise: white, a one-pole low cut, from mono to a different noise per ear */
+        const float nzl = G(NOISE) * .35f, nzw = G(NOISEW);
+        const float nzc = nzl > 0 ? ww_exp(-6.2831853f * G(NOISEHP) / e->sr) : 0;
+        const osc_warp_t W = { warp, 1.f + 7.f * warpf, 1.f / (1.f + .6f * warpf), (uint32_t)((0.5f - 0.48f * warpf) * 4294967296.0f), .5f + .45f * warpf, og > ww_wt_peak / 32768.f * 5e-4f ? og : ww_wt_peak / 32768.f * 5e-4f };   /* never 0: the fold and clip divide by it */
         const int jp = (int)P(UMODE) == 2 && nu > 1;
         float jg = 0, jdn = 0;
         if (jp) {
@@ -608,47 +719,11 @@ static void render_block(ww_engine_t *e, float *L, float *R)
             const float x = 3.14159265f * fh / e->sr; jg = x + x * x * x / 3 + 2 * x * x * x * x * x / 15;
             jdn = 1.f / (1 + 1.41421356f * jg + jg * jg);
         }
-        int32_t w = w0;
         float a = amp0;
         const int fading = v->state == 2;
         for (int i = 0; i < WW_BLOCK; i++) {
             float sl = 0, sr = 0;
-            for (int u = 0; u < nu; u++) {
-                const uint32_t p = v->ph[u] += v->inc[u];
-                float y;
-                switch (warp) {
-                case 1: {                                   /* bend: the wave's middle moves */
-                    const float x = (float)p * 2.3283064e-10f;
-                    const float m = x < bm ? x * (.5f / bm) : .5f + (x - bm) * (.5f / (1 - bm));
-                    y = hread(A, B, (uint32_t)(m * 4294967040.0f), sh, fsh, w);
-                    break; }
-                case 2:                                     /* PWM: the wave minus itself, shifted */
-                    y = (hread(A, B, p, sh, fsh, w) - hread(A, B, p + pwd, sh, fsh, w)) * .5f;
-                    break;
-                case 3: {                                   /* sync: a faster slave restarted by the note, with polyBLEP */
-                    const uint32_t sp_prev = v->sph[u];
-                    if (p < v->inc[u]) {                    /* the master wrapped inside this sample */
-                        const float x = (float)p / (float)v->inc[u];
-                        const float before = hread(A, B, sp_prev + (uint32_t)((1 - x) * (float)v->sinc[u]), sh, fsh, w);
-                        const float after = hread(A, B, 0, sh, fsh, w);
-                        const float h = after - before;
-                        v->sph[u] = (uint32_t)(x * (float)v->sinc[u]);
-                        v->pend[u] += h * .5f * x * x;
-                        y = hread(A, B, v->sph[u], sh, fsh, w) + h * .5f * (2 * x - x * x - 1);
-                    } else {
-                        v->sph[u] += v->sinc[u];
-                        y = hread(A, B, v->sph[u], sh, fsh, w);
-                    }
-                    const float out = v->pend[u];          /* one sample late, so the step before can be fixed */
-                    v->pend[u] = y; y = out;
-                    break; }
-                default: y = hread(A, B, p, sh, fsh, w);
-                }
-                if (warp == 4) y = adaa(y * og * g * 2.f, &v->wx[u], fold_f, fold_F) * mk / (og * 2.f);
-                else if (warp == 5) y = adaa(y * og * g * 2.f, &v->wx[u], clip_f, clip_F) * mk / (og * 2.f);
-                sl += y * v->gl[u];
-                sr += y * v->gr[u];
-            }
+            for (int u = 0; u < nu; u++) { const float y = osc_sample(v, u, &LA, &W); sl += y * v->gl[u]; sr += y * v->gr[u]; }
             sl *= og; sr *= og;
             if (jp) {
                 float *z = v->hp_z;
@@ -657,10 +732,23 @@ static void render_block(ww_engine_t *e, float *L, float *R)
                 hp = (sr - (1.41421356f + jg) * z[2] - z[3]) * jdn; bp = jg * hp + z[2];
                 z[2] = jg * hp + bp; z[3] += 2 * jg * bp; sr = hp;
             }
+            if (nt > nu) {
+                float bl = 0, br = 0;
+                for (int u = nu; u < nt; u++) { const float y = osc_sample(v, u, &LB, &W); bl += y * v->gl[u]; br += y * v->gr[u]; }
+                sl += bl * og; sr += br * og;
+                LB.w += LB.dw;
+            }
+            if (nzl > 0) {
+                const float n0 = rnd_bi(&v->nseed), n1 = rnd_bi(&v->nseed);
+                const float xl = n0, xr = n0 + (n1 - n0) * nzw;
+                v->nz_y[0] = nzc * (v->nz_y[0] + xl - v->nz_x[0]); v->nz_x[0] = xl;
+                v->nz_y[1] = nzc * (v->nz_y[1] + xr - v->nz_x[1]); v->nz_x[1] = xr;
+                sl += v->nz_y[0] * nzl; sr += v->nz_y[1] * nzl;
+            }
             if (sub > 0) {
                 v->subph += subinc;
-                const float s = sin_turn((float)v->subph * 2.3283064e-10f) * sub;
-                sl += s; sr += s;
+                const float s2 = sin_turn((float)v->subph * 2.3283064e-10f) * sub;
+                sl += s2; sr += s2;
             }
             if (ftype) ww_filter_proc(&v->filt, &sl, &sr);
             a += damp;
@@ -668,7 +756,7 @@ static void render_block(ww_engine_t *e, float *L, float *R)
             if (fading) { v->fade -= v->fade_step; if (v->fade < 0) v->fade = 0; gn *= v->fade; }
             L[i] += sl * gn;
             R[i] += sr * gn;
-            w += dw;
+            LA.w += LA.dw;
         }
         v->amp = amp;
         if ((fading && v->fade <= 0) || (v->env.st == 0 && !fading && ev <= 0)) v->state = 0;
