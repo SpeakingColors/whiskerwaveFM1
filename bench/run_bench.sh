@@ -20,7 +20,8 @@ run() {   # scenario blocks -> instructions
     s=$1; b=$2; e="$O/s${s}_${b}"
     "$CC" $FLAGS -DSCEN=$s -DBLOCKS=$b -c bench/fm1_bench.c -o "$e.o"
     "$TC/pi32v2/bin/ld" -T bench/bench.ld -e _start "$O/crt0.o" "$e.o" $objs --start-group "$LIB/libc.a" "$LIB/libcompiler_rt.a" --end-group -o "$e.elf"
-    python3 bench/elf2bin.py "$e.elf" "$e.bin" 0x02000120 0x120 2>/dev/null
+    python3 bench/elf2bin.py "$e.elf" "$e.bin" 0x02000120 0x120 2> "$e.img.txt"
+    [ "$s$b" = "18" ] && cat "$e.img.txt" >&2 && ls -la "$e.elf" "$e.bin" >&2
     "$EMU" --bin "$e.bin" --entry 0x02000120 --steps 4000000000 > "$e.log" 2>&1 || true
     [ "$s$b" = "18" ] && tail -40 "$e.log" >&2
     sed -n 's/^stopped after \([0-9]*\) instructions.*/\1/p' "$e.log" | head -1
