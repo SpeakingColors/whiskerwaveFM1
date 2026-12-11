@@ -25,15 +25,15 @@ struct ww_fx_s {
     /* 2 */ float drv_x[2], drv_lp[2];
     /* 3 */ int16_t ch_buf[2][WW_CHORUS_LEN]; int ch_w; float ch_ph;
     /* 4 */ int16_t dl_buf[2][WW_DELAY_MAX]; int dl_w; float dl_time, dl_lp[2], dl_hp[2];
-          float dl_x[2][40]; int dl_xi, dl_ph; float dl_s[2][20]; int dl_si;     /* the 2x decimator and interpolator */
+          float dl_x[2][80]; int dl_xi, dl_ph; float dl_s[2][40]; int dl_si; int dl_quiet;     /* the 2x decimator and interpolator */
     /* 5 */ int16_t rv_buf[WW_RV_TOTAL]; int rv_off[WW_RV_LINES], rv_len[WW_RV_LINES], rv_w[WW_RV_LINES];
-            float rv_lp[WW_RV_LINES], rv_ph; int16_t pre_buf[WW_PRE_LEN]; int pre_w; bq_t rv_hp; bqs_t rv_hps;
+            float rv_lp[WW_RV_LINES], rv_ph; int rv_quiet; int16_t pre_buf[WW_PRE_LEN]; int pre_w; bq_t rv_hp; bqs_t rv_hps;
     /* 6 */ bq_t ds; bqs_t dss[2][16];
     /* 7 */ dyn_t op;
     /* 8 */ xover_t ott_x1, ott_x2; dyn_t ott[3];
     /* 9 */ xover_t mb_x1, mb_x2, mb_x3; dyn_t mb[4];
     /* 10 */ xover_t mono_x; float mono_f; float dc_x[2], dc_y[2]; float clip_x[2];
-             float la[2][WW_LIM_LA]; int la_w; float lim_g, lim_peak[WW_LIM_LA];   /* lim_peak: the gain each sample needs */
+             float la[2][WW_LIM_LA]; int la_w, lim_n; float lim_g, lim_peak[WW_LIM_LA];   /* lim_peak: the gain each sample needs */
     float m_opto, m_ott[3], m_mb[4], m_lim;
     float last_lc, last_lo, last_mf, last_mid, last_hi, last_ds_f, last_ds_q, last_rvlc;
 };
@@ -80,10 +80,12 @@ static inline float coef(float ms, float sr) { return ms <= 0 ? 1.f : 1.f - ww_e
 static inline float maxf(float a, float b) { return a > b ? a : b; }
 static inline float absf(float a) { return a < 0 ? -a : a; }
 
-static void ring_put(int16_t *b, int len, int i, float v)
+static inline int wrap(int i, int len) { while (i < 0) i += len; while (i >= len) i -= len; return i; }   /* no divide */
+static inline void ring_put(int16_t *b, int len, int i, float v)
 {
+    (void)len;
     v *= 16384.f;
-    b[i % len] = (int16_t)(v > 32767.f ? 32767.f : v < -32767.f ? -32767.f : v);
+    b[i] = (int16_t)(v > 32767.f ? 32767.f : v < -32767.f ? -32767.f : v);
 }
 /* the half-band filter of the delay's 2x down and up sampling: 39 taps, the odd ones (offset 1, 3, ... 19), flat to
  * 8.4 kHz within 0.001 dB, -81 dB from 13.7 kHz (remez); the even ones are 0 and the centre 0.5 */
@@ -93,16 +95,17 @@ static const float HB[10] = {0.315646942f, -0.0983442775f, 0.0514583515f, -0.029
 static inline float ring_get4(const int16_t *b, int len, float pos)
 {
     int i = (int)pos; if ((float)i > pos) i--; const float f = pos - (float)i;
-    i = ((i % len) + len) % len;
-    const float xm = b[(i + len - 1) % len], x0 = b[i], x1 = b[(i + 1) % len], x2 = b[(i + 2) % len];
+    i = wrap(i, len);
+    const int im = i == 0 ? len - 1 : i - 1, i1 = i + 1 == len ? 0 : i + 1, i2 = i1 + 1 == len ? 0 : i1 + 1;
+    const float xm = b[im], x0 = b[i], x1 = b[i1], x2 = b[i2];
     const float c1 = .5f * (x1 - xm), c2 = xm - 2.5f * x0 + 2.f * x1 - .5f * x2, c3 = .5f * (x2 - xm) + 1.5f * (x0 - x1);
     return (((c3 * f + c2) * f + c1) * f + x0) * (1.f / 16384.f);
 }
 static inline float ring_get(const int16_t *b, int len, float pos)      /* pos samples back from w, fractional */
 {
     int i = (int)pos; if ((float)i > pos) i--; const float f = pos - (float)i;      /* floor: a negative position must not extrapolate */
-    i = ((i % len) + len) % len;
-    const int j = (i + 1) % len;
+    i = wrap(i, len);
+    const int j = i + 1 == len ? 0 : i + 1;
     return (b[i] + (b[j] - b[i]) * f) * (1.f / 16384.f);
 }
 
@@ -229,7 +232,7 @@ void ww_fx_process(ww_fx_t *fx, const void *eng, float *L, float *R)
             wl /= (float)nv; wr /= (float)nv;
             L[i] = L[i] * (1 - .5f * chmix) + wl * chmix * .7f;
             R[i] = R[i] * (1 - .5f * chmix) + wr * chmix * .7f;
-            fx->ch_w = (fx->ch_w + 1) % WW_CHORUS_LEN;
+            if (++fx->ch_w == WW_CHORUS_LEN) fx->ch_w = 0;
             fx->ch_ph += dph; if (fx->ch_ph >= 1) fx->ch_ph -= 1;
         }
     }
@@ -238,7 +241,8 @@ void ww_fx_process(ww_fx_t *fx, const void *eng, float *L, float *R)
      * the rate (half-band down and up sampling, echoes flat to 8.4 kHz) so 0.75 s fits in 66 KB; its delay time is held
      * on a whole half-rate sample once it has settled, so the echoes are not softened by interpolation */
     const float dlmix = G(DLMIX);
-    {
+    if (dlmix > 1e-4f || fx->dl_quiet < 64) {          /* after the mix goes to 0: until the echoes are silent */
+        float dl_pk = 0;
         const float hsr = sr * .5f;
         float t = ww_div_beats[(int)P(DLDIV)] * 60.f / P(TEMPO) * hsr - 19.f;      /* 19: the two half-band filters */
         if (t > WW_DELAY_MAX - 4) t = WW_DELAY_MAX - 4;
@@ -251,18 +255,19 @@ void ww_fx_process(ww_fx_t *fx, const void *eng, float *L, float *R)
         const float in = dlmix > 1e-4f ? 1.f : 0.f;
         for (int i = 0; i < WW_BLOCK; i++) {
             /* into the decimator */
-            const int xi = fx->dl_xi = (fx->dl_xi + 1) % 40;
-            if (ping) { fx->dl_x[0][xi] = (L[i] + R[i]) * .5f * in; fx->dl_x[1][xi] = 0; }
-            else { fx->dl_x[0][xi] = L[i] * in; fx->dl_x[1][xi] = R[i] * in; }
+            const int xi = fx->dl_xi = fx->dl_xi + 1 == 40 ? 0 : fx->dl_xi + 1;
+            /* each history twice (at i and i + 40), so the filter reads it in one piece, no wrap */
+            if (ping) { fx->dl_x[0][xi] = fx->dl_x[0][xi + 40] = (L[i] + R[i]) * .5f * in; fx->dl_x[1][xi] = fx->dl_x[1][xi + 40] = 0; }
+            else { fx->dl_x[0][xi] = fx->dl_x[0][xi + 40] = L[i] * in; fx->dl_x[1][xi] = fx->dl_x[1][xi + 40] = R[i] * in; }
             float wl, wr;
             fx->dl_ph ^= 1;
             if (fx->dl_ph) {
                 /* a half-rate step: decimate, read, filter the feedback, write */
                 float xd[2];
                 for (int c = 0; c < 2; c++) {
-                    const float *x = fx->dl_x[c];
-                    float acc = .5f * x[(xi + 40 - 19) % 40];
-                    for (int k = 0; k < 10; k++) acc += HB[k] * (x[(xi + 40 - 19 - (2 * k + 1)) % 40] + x[(xi + 40 - 19 + (2 * k + 1)) % 40]);
+                    const float *x = fx->dl_x[c] + xi + 21;              /* the centre tap, 19 samples back */
+                    float acc = .5f * x[0];
+                    for (int k = 0; k < 10; k++) acc += HB[k] * (x[-(2 * k + 1)] + x[2 * k + 1]);
                     xd[c] = acc;
                 }
                 const float dd = t - fx->dl_time;
@@ -275,44 +280,53 @@ void ww_fx_process(ww_fx_t *fx, const void *eng, float *L, float *R)
                 const float fl = fx->dl_lp[0] - fx->dl_hp[0], fr = fx->dl_lp[1] - fx->dl_hp[1];
                 if (ping) { ring_put(fx->dl_buf[0], WW_DELAY_MAX, fx->dl_w, xd[0] + fr * fb); ring_put(fx->dl_buf[1], WW_DELAY_MAX, fx->dl_w, fl * fb); }
                 else { ring_put(fx->dl_buf[0], WW_DELAY_MAX, fx->dl_w, xd[0] + fl * fb); ring_put(fx->dl_buf[1], WW_DELAY_MAX, fx->dl_w, xd[1] + fr * fb); }
-                fx->dl_w = (fx->dl_w + 1) % WW_DELAY_MAX;
+                if (++fx->dl_w == WW_DELAY_MAX) fx->dl_w = 0;
                 /* out through the interpolator: the odd taps */
-                const int si = fx->dl_si = (fx->dl_si + 1) % 20;
-                fx->dl_s[0][si] = rl; fx->dl_s[1][si] = rr;
+                const int si = fx->dl_si = fx->dl_si + 1 == 20 ? 0 : fx->dl_si + 1;
+                fx->dl_s[0][si] = fx->dl_s[0][si + 20] = rl; fx->dl_s[1][si] = fx->dl_s[1][si + 20] = rr;
                 float yo[2];
                 for (int c = 0; c < 2; c++) {
-                    const float *sh = fx->dl_s[c];
+                    const float *sh = fx->dl_s[c] + si + 11;
                     float acc = 0;
-                    for (int k = 1; k <= 10; k++) acc += HB[k - 1] * (sh[(si + 20 - 9 - k) % 20] + sh[(si + 20 - 10 + k) % 20]);
+                    for (int k = 1; k <= 10; k++) acc += HB[k - 1] * (sh[-k] + sh[k - 1]);
                     yo[c] = 2.f * acc;
                 }
                 wl = yo[0]; wr = yo[1];
+                dl_pk = maxf(dl_pk, absf(rl) + absf(rr) + absf(xd[0]) + absf(xd[1]));
             } else {
-                wl = fx->dl_s[0][(fx->dl_si + 20 - 9) % 20]; wr = fx->dl_s[1][(fx->dl_si + 20 - 9) % 20];
+                wl = fx->dl_s[0][fx->dl_si + 11]; wr = fx->dl_s[1][fx->dl_si + 11];
             }
             L[i] += wl * dlmix; R[i] += wr * dlmix;
         }
+        fx->dl_quiet = dlmix > 1e-4f || dl_pk > 3e-5f ? 0 : fx->dl_quiet + 1;
     }
 
     /* 5 reverb: 8-line feedback delay network (Householder mix), damped and slowly modulated; input low cut (mix ready) */
     const float rvmix = G(RVMIX);
-    if (rvmix > 1e-4f || fx->rv_ph != 0) {
+    if (rvmix > 1e-4f || fx->rv_quiet < 64) {          /* after the mix goes to 0: until the tail is silent */
         if (G(RVLOCUT) != fx->last_rvlc) { bq_set(&fx->rv_hp, 1, G(RVLOCUT), .7071f, 0, sr); fx->last_rvlc = G(RVLOCUT); }
         const float t60 = .3f + G(RVSIZE) * G(RVSIZE) * 8.f;              /* decay, seconds */
         const float dmp = coef(1000.f / (6.283185f * (1500.f + 16000.f * (1 - G(RVDAMP)))), sr);
         const float pre = P(RVPRE) * .001f * sr;
         float gfb[WW_RV_LINES];
         for (int k = 0; k < WW_RV_LINES; k++) gfb[k] = ww_db(-60.f * (float)(fx->rv_len[k] - 64) / (t60 * sr));
+        /* the lines' slow modulation (0.7 Hz, 24 +- 20 samples): its value at this block's start and end, linear between */
+        float mod0[WW_RV_LINES], dmod[WW_RV_LINES];
+        const float ph1 = fx->rv_ph + .7f * WW_BLOCK / sr;
+        for (int k = 0; k < WW_RV_LINES; k++) {
+            mod0[k] = 24.f + 20.f * ww_sinf(6.2831853f * (fx->rv_ph + (float)k * .125f));
+            dmod[k] = (24.f + 20.f * ww_sinf(6.2831853f * (ph1 + (float)k * .125f)) - mod0[k]) * (1.f / WW_BLOCK);
+        }
+        fx->rv_ph = ph1 >= 1 ? ph1 - 1 : ph1;
+        float rv_pk = 0;
         for (int i = 0; i < WW_BLOCK; i++) {
             const float in = bq(&fx->rv_hp, &fx->rv_hps, (L[i] + R[i]) * .5f) * (rvmix > 1e-4f ? 1.f : 0.f);
             fx->pre_buf[fx->pre_w] = (int16_t)ww_clampf(in * 16384.f, -32767, 32767);
             const float x = ring_get(fx->pre_buf, WW_PRE_LEN, (float)fx->pre_w - (pre < 1 ? 1 : pre));
-            fx->pre_w = (fx->pre_w + 1) % WW_PRE_LEN;
+            if (++fx->pre_w == WW_PRE_LEN) fx->pre_w = 0;
             float o[WW_RV_LINES], sum = 0;
-            fx->rv_ph += .7f / sr; if (fx->rv_ph >= 1) fx->rv_ph -= 1;
             for (int k = 0; k < WW_RV_LINES; k++) {
-                const float mod = 24.f + 20.f * ww_sinf(6.2831853f * (fx->rv_ph + k * .125f));
-                const float back = (float)(fx->rv_len[k] - 64) - mod + 32.f;
+                const float back = (float)(fx->rv_len[k] - 64) - (mod0[k] + dmod[k] * (float)i) + 32.f;
                 float y = ring_get(fx->rv_buf + fx->rv_off[k], fx->rv_len[k], (float)fx->rv_w[k] - back);
                 fx->rv_lp[k] += (y - fx->rv_lp[k]) * dmp;
                 o[k] = fx->rv_lp[k] * gfb[k];
@@ -321,12 +335,14 @@ void ww_fx_process(ww_fx_t *fx, const void *eng, float *L, float *R)
             sum *= 2.f / WW_RV_LINES;
             for (int k = 0; k < WW_RV_LINES; k++) {
                 ring_put(fx->rv_buf + fx->rv_off[k], fx->rv_len[k], fx->rv_w[k], o[k] - sum + x * ((k & 1) ? .5f : -.5f) * 1.2f);
-                fx->rv_w[k] = (fx->rv_w[k] + 1) % fx->rv_len[k];
+                if (++fx->rv_w[k] == fx->rv_len[k]) fx->rv_w[k] = 0;
             }
             const float wl = o[0] - o[2] + o[4] - o[6] + .5f * (o[1] + o[5]);
             const float wr = o[1] - o[3] + o[5] - o[7] + .5f * (o[2] + o[6]);
             L[i] += wl * .35f * rvmix; R[i] += wr * .35f * rvmix;
+            rv_pk = maxf(rv_pk, absf(wl) + absf(wr) + absf(in));
         }
+        fx->rv_quiet = rvmix > 1e-4f || rv_pk > 3e-5f ? 0 : fx->rv_quiet + 1;
     }
 
     /* 6 disperser: 16 all-pass stages at one frequency; the amount picks how many, crossfading between stages */
@@ -485,12 +501,14 @@ void ww_fx_process(ww_fx_t *fx, const void *eng, float *L, float *R)
          * lowest need in the window fast enough to be there when that sample comes out */
         fx->la[0][fx->la_w] = l; fx->la[1][fx->la_w] = r;
         const float pk = maxf(absf(l), absf(r));
+        if (fx->lim_peak[fx->la_w] < 1.f) fx->lim_n--;
         fx->lim_peak[fx->la_w] = pk > ceil ? ceil / pk : 1.f;
+        if (fx->lim_peak[fx->la_w] < 1.f) fx->lim_n++;
         float need = 1.f;
-        for (int j = 0; j < WW_LIM_LA; j++) if (fx->lim_peak[j] < need) need = fx->lim_peak[j];
+        if (fx->lim_n > 0) for (int j = 0; j < WW_LIM_LA; j++) if (fx->lim_peak[j] < need) need = fx->lim_peak[j];
         if (need < fx->lim_g) fx->lim_g += (need - fx->lim_g) * .15f;
         else fx->lim_g += (need - fx->lim_g) * lim_rel;
-        const int rd = (fx->la_w + 1) % WW_LIM_LA;
+        const int rd = fx->la_w + 1 == WW_LIM_LA ? 0 : fx->la_w + 1;
         float ol = fx->la[0][rd] * fx->lim_g, orr = fx->la[1][rd] * fx->lim_g;
         ol = ww_clampf(ol, -ceil, ceil); orr = ww_clampf(orr, -ceil, ceil);   /* safety: never over the ceiling */
         fx->la_w = rd;

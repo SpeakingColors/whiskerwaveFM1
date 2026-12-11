@@ -19,6 +19,7 @@ typedef struct {
     float sc[8], sc_to[8], dsc[8];   /* gg kfb res sh fg rate mix dg, ramped */
     float ap[8], ap_to[8], dap[8];   /* phaser allpass coefficients, ramped */
     int n, djm, ramp, fresh;
+    int nc, nap;                     /* how many of c and ap this model uses (only those are ramped) */
     float r[3];
     /* 2x oversampled pre-drive (the plugin's OS2) */
     ww_bq_t up1, up2;

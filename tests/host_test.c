@@ -170,6 +170,26 @@ static void test_table_change(void)
 }
 
 
+
+/* ---- unison aliasing: 8 voices, no detune (all on the harmonics, so aliasing is measurable); the side voices read
+ * linearly on the oversampled levels (WW_HQ_VOICES): limit 6 dB above the one-voice limits */
+static void test_alias_unison(void)
+{
+    printf("aliasing, 8 unison voices at one pitch (Sine to Saw at the saw end):\n");
+    static const int notes[4] = {48, 60, 84, 108};
+    for (int k = 0; k < 4; k++) {
+        ww_init(&E, SR);
+        ww_set_param(&E, WW_P_TABLE, find_table("Sine to Saw")); ww_set_param(&E, WW_P_POS, 1); ww_set_param(&E, WW_P_RND, 1);
+        ww_set_param(&E, WW_P_SUS, 1); ww_set_param(&E, WW_P_UNI, 8); ww_set_param(&E, WW_P_UDET, 0);
+        settle(); ww_note_on(&E, notes[k], 1);
+        const int n = AN + 4096; float *x = render(n, 0);
+        const double db = alias_db(x, n, 440.0 * pow(2, (notes[k] - 69) / 12.0));
+        printf("  note %3d: %6.1f dB\n", notes[k], db);
+        CHECK(db < -54, "unison note %d aliasing %.1f dB", notes[k], db);
+        free(x);
+    }
+}
+
 /* ---- filter: LP 24 at 1 kHz takes the saw's 8th harmonic (4.2 kHz, note 60) down by 30 dB or more; high resonance stays finite */
 static double band_db(const float *x, int n, double f)
 {
@@ -409,6 +429,7 @@ int main(int argc, char **argv)
     test_alias();
     test_clicks();
     test_table_change();
+    test_alias_unison();
     test_filter();
     test_warps();
     test_arp();

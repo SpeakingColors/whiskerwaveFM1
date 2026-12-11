@@ -96,6 +96,14 @@ void ww_filter_set(ww_filter_t *f, int type, float fcut, float res, float drv, f
     }
     targets(f, fcut, res, drv, sh);
     const float inv = 1.f / WW_BLOCK;
+    { const int t = f->pt; f->nc = t == 55 ? 12 : (t == 3 || t == 7) ? 8 : 4; f->nap = t == 34 ? 8 : 0; }
+    if (!changed) {                                   /* nothing moved: no ramp at all */
+        int same = 1;
+        for (int i = 0; i < f->nc && same; i++) same = f->c_to[i] == f->c[i];
+        for (int i = 0; i < 8 && same; i++) same = f->sc_to[i] == f->sc[i];
+        for (int i = 0; i < f->nap && same; i++) same = f->ap_to[i] == f->ap[i];
+        if (same) { f->ramp = 0; return; }
+    }
     if (changed) {
         for (int i = 0; i < 16; i++) { f->c[i] = f->c_to[i]; f->dc[i] = 0; }
         for (int i = 0; i < 8; i++) { f->sc[i] = f->sc_to[i]; f->dsc[i] = 0; f->ap[i] = f->ap_to[i]; f->dap[i] = 0; }
@@ -186,12 +194,14 @@ static float one(ww_filter_t *f, int ch, float x)
 void ww_filter_proc(ww_filter_t *f, float *l, float *r)
 {
     if (f->type == 0) return;
-    if (f->ramp > 0) {
-        for (int i = 0; i < 16; i++) f->c[i] += f->dc[i];
-        for (int i = 0; i < 8; i++) { f->sc[i] += f->dsc[i]; f->ap[i] += f->dap[i]; }
+    if (f->ramp > 0) {                                 /* only the coefficients this model uses */
+        for (int i = 0; i < f->nc; i++) f->c[i] += f->dc[i];
+        for (int i = 0; i < 8; i++) f->sc[i] += f->dsc[i];
+        for (int i = 0; i < f->nap; i++) f->ap[i] += f->dap[i];
         if (--f->ramp == 0) {
-            for (int i = 0; i < 16; i++) f->c[i] = f->c_to[i];
-            for (int i = 0; i < 8; i++) { f->sc[i] = f->sc_to[i]; f->ap[i] = f->ap_to[i]; }
+            for (int i = 0; i < f->nc; i++) f->c[i] = f->c_to[i];
+            for (int i = 0; i < 8; i++) f->sc[i] = f->sc_to[i];
+            for (int i = 0; i < f->nap; i++) f->ap[i] = f->ap_to[i];
         }
     }
     *l = one(f, 0, *l);

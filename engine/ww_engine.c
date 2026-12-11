@@ -538,6 +538,16 @@ static inline float hread(const int16_t *A, const int16_t *B, uint32_t p, int sh
     const int32_t c3 = ((x2 - xm) >> 1) + ((3 * (x0 - x1)) >> 1);
     return (float)((x0 + ((((((c3 * t) >> 13) + c2) * t >> 13) + c1) * t >> 13)) << 1);
 }
+/* linear read, for the levels sampled 8 and 16 times over (1 and up): their images sit as low as Hermite's at level 0 */
+static inline float lread(const int16_t *A, const int16_t *B, uint32_t p, int sh, int fsh, int32_t w)
+{
+    const uint32_t ix = p >> sh;
+    const int32_t t = (int32_t)((p >> fsh) & 0x7FFF) >> 2;          /* Q13 */
+    const int16_t *pa = A + ix, *pb = B + ix;
+    const int32_t x0 = pa[0] + (((pb[0] - pa[0]) * w) >> 15);
+    const int32_t x1 = pa[1] + (((pb[1] - pa[1]) * w) >> 15);
+    return (float)(x0 + (((x1 - x0) * t) >> 13));
+}
 /* fold and clip with first-order antiderivative anti-aliasing */
 static float fold_f(float x) { float u = (x + 1) * .25f; u -= (float)(int)u; if (u < 0) u += 1; return 1 - 4 * (u > .5f ? u - .5f : .5f - u); }
 static float fold_F(float x) { float u = (x + 1) * .25f; u -= (float)(int)u; if (u < 0) u += 1; return u < .5f ? 4 * (2 * u * u - u) : 4 * (3 * u - 2 * u * u) - 4; }
@@ -552,8 +562,14 @@ static float adaa(float x, float *xp, float (*f)(float), float (*F)(float))
 }
 
 /* ------------------------------------------------------------------ render */
+#ifndef LIN_FROM
+#define LIN_FROM 1        /* from this table level (8x and more over the top harmonic) the side unison voices read linearly */
+#endif
+#ifndef WW_HQ_VOICES
+#define WW_HQ_VOICES 2    /* per layer, the first voices (the centre and the next) always read with Hermite */
+#endif
 /* one layer's frames and table level for this block */
-typedef struct { const int16_t *A, *B; int sh, fsh; int32_t w, dw; } osc_layer_t;
+typedef struct { const int16_t *A, *B; int sh, fsh, lin; int32_t w, dw; } osc_layer_t;
 static void layer_frames(osc_layer_t *L, float pos0, float pos1, int lev)
 {
     const float fi0 = pos0 * (WW_FRAMES - 1), fi1 = pos1 * (WW_FRAMES - 1);
@@ -564,7 +580,7 @@ static void layer_frames(osc_layer_t *L, float pos0, float pos1, int lev)
     const int16_t *fr0 = ww_ram + (uint32_t)f1 * WW_FRAME_STRIDE, *fr1 = fr0 + WW_FRAME_STRIDE;
     const int size = ww_lev_size[lev];
     int bits = 0; while ((1 << bits) < size) bits++;
-    L->sh = 32 - bits; L->fsh = 17 - bits;
+    L->sh = 32 - bits; L->fsh = 17 - bits; L->lin = lev >= LIN_FROM;
     L->A = fr0 + ww_lev_off[lev]; L->B = fr1 + ww_lev_off[lev];
 }
 
@@ -575,14 +591,14 @@ static void layer_bframes(osc_layer_t *L, float w0, float w1, int lev)
     L->w = a; L->dw = (b - a) / WW_BLOCK;
     const int size = ww_lev_size[lev];
     int bits = 0; while ((1 << bits) < size) bits++;
-    L->sh = 32 - bits; L->fsh = 17 - bits;
+    L->sh = 32 - bits; L->fsh = 17 - bits; L->lin = lev >= LIN_FROM;
     L->A = ww_bram[0] + ww_lev_off[lev]; L->B = ww_bram[1] + ww_lev_off[lev];
 }
 
 typedef struct { int warp; float g, mk; uint32_t pwd; float bm, og; } osc_warp_t;
 
 /* one unison voice's next sample, warped */
-static inline float osc_sample(ww_voice_t *v, int u, const osc_layer_t *L, const osc_warp_t *W)
+static inline float osc_sample(ww_voice_t *v, int u, int hq, const osc_layer_t *L, const osc_warp_t *W)
 {
     const int16_t *A = L->A, *B = L->B; const int sh = L->sh, fsh = L->fsh; const int32_t w = L->w;
     const uint32_t p = v->ph[u] += v->inc[u];
@@ -613,7 +629,7 @@ static inline float osc_sample(ww_voice_t *v, int u, const osc_layer_t *L, const
         const float out = v->pend[u];          /* one sample late, so the step before can be fixed */
         v->pend[u] = y; y = out;
         break; }
-    default: y = hread(A, B, p, sh, fsh, w);
+    default: y = (L->lin && !hq) ? lread(A, B, p, sh, fsh, w) : hread(A, B, p, sh, fsh, w);
     }
     if (W->warp == 4) y = adaa(y * W->og * W->g * 2.f, &v->wx[u], fold_f, fold_F) * W->mk / (W->og * 2.f);
     else if (W->warp == 5) y = adaa(y * W->og * W->g * 2.f, &v->wx[u], clip_f, clip_F) * W->mk / (W->og * 2.f);
@@ -723,7 +739,7 @@ static void render_block(ww_engine_t *e, float *L, float *R)
         const int fading = v->state == 2;
         for (int i = 0; i < WW_BLOCK; i++) {
             float sl = 0, sr = 0;
-            for (int u = 0; u < nu; u++) { const float y = osc_sample(v, u, &LA, &W); sl += y * v->gl[u]; sr += y * v->gr[u]; }
+            for (int u = 0; u < nu; u++) { const float y = osc_sample(v, u, u < WW_HQ_VOICES, &LA, &W); sl += y * v->gl[u]; sr += y * v->gr[u]; }
             sl *= og; sr *= og;
             if (jp) {
                 float *z = v->hp_z;
@@ -734,7 +750,7 @@ static void render_block(ww_engine_t *e, float *L, float *R)
             }
             if (nt > nu) {
                 float bl = 0, br = 0;
-                for (int u = nu; u < nt; u++) { const float y = osc_sample(v, u, &LB, &W); bl += y * v->gl[u]; br += y * v->gr[u]; }
+                for (int u = nu; u < nt; u++) { const float y = osc_sample(v, u, u - nu < WW_HQ_VOICES, &LB, &W); bl += y * v->gl[u]; br += y * v->gr[u]; }
                 sl += bl * og; sr += br * og;
                 LB.w += LB.dw;
             }

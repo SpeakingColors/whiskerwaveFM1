@@ -11,19 +11,18 @@ CC="$TC/pi32v2/bin/clang"; LIB="$TC/pi32v2/lib/r3"
 FLAGS="-target pi32v2 -mcpu=r3 -mfprev1 -O2 -ffp-contract=off -ffreestanding -fno-builtin -Iengine -Ibuild/gen -std=c99"
 SRC="engine/ww_engine.c engine/ww_build.c engine/ww_filter.c engine/ww_fx.c build/gen/ww_tables_gen.c build/gen/ww_presets_gen.c"
 "$CC" -target pi32v2 -c bench/crt0.S -o "$O/crt0.o"
-objs=""
-for f in $SRC; do o="$O/$(basename "$f" .c).o"; "$CC" $FLAGS -c "$f" -o "$o"; objs="$objs $o"; done
+objs=""; objs_hq=""
+for f in $SRC; do o="$O/$(basename "$f" .c).o"; "$CC" $FLAGS -c "$f" -o "$o"; objs="$objs $o"
+    oh="$O/$(basename "$f" .c).hq.o"; "$CC" $FLAGS -DWW_HQ_VOICES=24 -c "$f" -o "$oh"; objs_hq="$objs_hq $oh"; done
 # code size of the engine (without the tables)
 ls "$TC/common/bin" "$TC/pi32v2/bin" > "$O/tools.txt" 2>&1 || true
 ( "$TC/common/bin/size" $objs 2>/dev/null || "$TC/common/bin/llvm-size" $objs 2>/dev/null || true ) | tee "$O/size.txt"
-run() {   # scenario blocks -> instructions
-    s=$1; b=$2; e="$O/s${s}_${b}"
+run() {   # scenario blocks [objects] -> instructions
+    s=$1; b=$2; e="$O/s${s}_${b}${3:+_hq}"; ob="${3:-$objs}"
     "$CC" $FLAGS -DSCEN=$s -DBLOCKS=$b -c bench/fm1_bench.c -o "$e.o"
-    "$TC/pi32v2/bin/ld" -T bench/bench.ld -e _start "$O/crt0.o" "$e.o" $objs --start-group "$LIB/libc.a" "$LIB/libcompiler_rt.a" --end-group -o "$e.elf"
+    "$TC/pi32v2/bin/ld" -T bench/bench.ld -e _start "$O/crt0.o" "$e.o" $ob --start-group "$LIB/libc.a" "$LIB/libcompiler_rt.a" --end-group -o "$e.elf"
     python3 bench/elf2bin.py "$e.elf" "$e.bin" 0x02000120 0x120 2> "$e.img.txt"
-    [ "$s$b" = "18" ] && cat "$e.img.txt" >&2 && ls -la "$e.elf" "$e.bin" >&2
     "$EMU" --bin "$e.bin" --entry 0x02000120 --steps 4000000000 > "$e.log" 2>&1 || true
-    [ "$s$b" = "18" ] && tail -40 "$e.log" >&2
     sed -n 's/^stopped after \([0-9]*\) instructions.*/\1/p' "$e.log" | head -1
 }
 printf '%-44s %12s %10s\n' "scenario" "insn/sample" "of 8160" | tee "$O/report.txt"
@@ -35,6 +34,10 @@ for s in 0 1 2 3 4 5 6 7 8 10 11 12 13 14 15 16 17 18 19; do
     a=$(run $s 8); b=$(run $s 40)
     if [ -z "$a" ] || [ -z "$b" ]; then printf '%-44s %12s\n' "$n" "no result (see $O/s${s}_8.log)" | tee -a "$O/report.txt"; continue; fi
     python3 -c "import sys; a,b=int(sys.argv[1]),int(sys.argv[2]); x=(b-a)/(32*32); print('%-44s %12.0f %9.1f%%' % (sys.argv[3], x, 100*x/8160))" "$a" "$b" "$n" | tee -a "$O/report.txt"
+done
+for s in 2 4; do   # every unison voice read with Hermite (WW_HQ_VOICES=24), for the cost of the linear side voices
+    a=$(run $s 8 "$objs_hq"); b=$(run $s 40 "$objs_hq")
+    [ -n "$a" ] && [ -n "$b" ] && python3 -c "import sys; a,b=int(sys.argv[1]),int(sys.argv[2]); x=(b-a)/(32*32); print('%-44s %12.0f %9.1f%%' % (sys.argv[3], x, 100*x/8160))" "$a" "$b" "$([ $s = 2 ] && echo '1 note, 16 unison, all Hermite' || echo '8 notes x 8 unison, all Hermite')" | tee -a "$O/report.txt"
 done
 for s in 20 21; do
     a=$(run $s 1); b=$(run $s 3)
