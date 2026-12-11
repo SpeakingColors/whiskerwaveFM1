@@ -10,7 +10,7 @@ PLUGIN ?= ../whiskerwave-vst
 TABLES ?= 0,34,2,3,30,28,38,4,33,29,16,5,27,11,26,39,37,8,31,6,12,23,24,17,14,25,18,15
 BUDGET_KIB ?= 640
 CC ?= cc
-CFLAGS ?= -O2 -std=c99 -Wall -Wextra -Wno-unused-parameter
+CFLAGS ?= -O2 -std=c99 -Wall -Wextra -Wno-unused-parameter -ffp-contract=off -Werror=double-promotion
 
 GEN = build/gen/ww_tables_gen.c
 PGEN = build/gen/ww_presets_gen.c
