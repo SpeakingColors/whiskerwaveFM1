@@ -23,9 +23,16 @@
 #define WW_MAX_UNI 16                /* unison voices of oscillator A per note */
 #define WW_MAX_UNIB 8                /* unison voices of oscillator B per note */
 #define WW_MAX_OSC (WW_MAX_UNI + WW_MAX_UNIB)
-#ifndef WW_OSC_BUDGET
-#define WW_OSC_BUDGET 96             /* oscillator voices at once over all notes (set from the device measurement) */
+/* the CPU budget, in the FM-1's instructions per sample (measured in fm1-emu with the device compiler, bench/):
+ * 8,160 cycles a sample at 360 MHz; the engine keeps to WW_CPU_BUDGET so the screen, keys and MIDI have the rest */
+#ifndef WW_CPU_BUDGET
+#define WW_CPU_BUDGET 6000
 #endif
+#define WW_COST_IDLE 900             /* the engine with nothing playing */
+#define WW_COST_NOTE 92              /* a note's envelopes, modulation, amp */
+#define WW_COST_FILT 171             /* its filter */
+#define WW_COST_OSC 83               /* an oscillator voice read linearly */
+#define WW_COST_OSC_HQ 114           /* an oscillator voice read with Hermite (the first two of each layer) */
 #define WW_FADE_MS 6.f
 #define WW_GLIDE_MS 15.f
 #define WW_WHEEL_MS 8.f
@@ -116,6 +123,7 @@ void ww_render(ww_engine_t *e, int32_t *left, int32_t *right, int n);
 /* the same as float, -1..1 */
 void ww_render_f(ww_engine_t *e, float *left, float *right, int n);
 int ww_active_voices(const ww_engine_t *e);
+int ww_cpu_estimate(const ww_engine_t *e);   /* the engine's cost now, in device instructions per sample (WW_CPU_BUDGET) */
 /* call from the main loop (not the audio interrupt): builds a newly chosen table once the sound has faded */
 void ww_service(ww_engine_t *e);
 

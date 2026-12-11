@@ -46,8 +46,9 @@ build/wasm/ww.wasm: web/wasm_api.c web/wasm_stub.c $(SRC) $(PGEN) engine/*.h
 	clang --target=wasm32 -O3 -std=c99 -ffreestanding -nostdlib -fno-builtin -Iengine -mbulk-memory -Wl,--no-entry $(WASM_EXPORTS) \
 	  -Wl,--initial-memory=4194304 -Wl,-z,stack-size=65536 -o $@ web/wasm_api.c web/wasm_stub.c $(SRC) $(PGEN)
 
-web: build/wasm/ww.wasm web/index.template.html tools/make_web.py
+web: build/wasm/ww.wasm web/index.template.html web/fm1_mockup.template.html tools/make_web.py
 	mkdir -p build/web
+	python3 tools/make_web.py web/fm1_mockup.template.html build/wasm/ww.wasm "$(shell git describe --always --dirty 2>/dev/null || echo dev)" build/web/fm1-mockup.html
 	python3 tools/make_web.py web/index.template.html build/wasm/ww.wasm "$(shell git describe --always --dirty 2>/dev/null || echo dev)" build/web/index.html
 
 levels: build/level_presets

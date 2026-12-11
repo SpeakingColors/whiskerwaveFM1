@@ -1,0 +1,630 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>WhiskerWave FM1</title>
+<meta name="claude:search" content="Interactive mockup of the WhiskerWave FM1 firmware on an M-VAVE FM-1: the real synth engine runs in the page. Turn the FM-1's knobs, press its page buttons and play its touch keys, a computer keyboard or a MIDI keyboard; the 240 pixel screen shows every page with live waves, curves and dB meters. A grey pocket synth with a square purple screen.">
+<style>
+/* VOICE: a working instrument, exact and calm. IDEA: the FM-1 itself, running our firmware. PICTURE: the unit, full size.
+   COLOUR and TYPE: the FM-1's greys; the screen in Soda Pop on deep purple. LAYOUT: the unit fills the window, no scrolling. */
+:root{--body:#4b4b4e;--body2:#3e3e41;--key:#3a2f31;--keyhi:#4a3c3e;--ink:#efe8ff;--lab:#cfc3ea;--sky:#6CC9F5;--mint:#02EBBA;--orchid:#A43DFF;--pink:#FF1383;--peri:#774BF9;--yel:#FFD100}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{width:100%;height:100%;overflow:hidden;background:#141216;color:var(--ink);font:13px/1.3 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;user-select:none;-webkit-user-select:none;touch-action:none}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+#stage{position:absolute;left:50%;top:50%;width:1750px;height:1050px;transform-origin:center}
+#dev{position:absolute;inset:0}
+#scr{position:absolute;left:488px;top:96px;width:324px;height:324px;image-rendering:pixelated;border-radius:4px}
+.kn{cursor:ns-resize}
+.btn{cursor:pointer}
+.key{cursor:pointer}
+#tip{position:fixed;z-index:9;max-width:300px;background:#0d0820f2;border:1px solid var(--orchid);color:var(--ink);padding:8px 10px;border-radius:8px;font-size:13px;pointer-events:none;display:none}
+#start{position:absolute;inset:0;z-index:8;background:#141216ee;display:flex;align-items:center;justify-content:center}
+#start button{font:600 26px system-ui;padding:18px 40px;border-radius:14px;border:2px solid var(--orchid);background:#2a1a44;color:var(--ink);cursor:pointer}
+</style>
+</head>
+<body>
+<div id="stage">
+<svg id="dev" viewBox="0 0 1750 1050" xmlns="http://www.w3.org/2000/svg">
+ <defs>
+  <linearGradient id="bodyg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#55555a"/><stop offset="1" stop-color="#3f3f43"/></linearGradient>
+  <radialGradient id="knobg" cx=".4" cy=".35" r=".7"><stop offset="0" stop-color="#5c5a58"/><stop offset="1" stop-color="#1f1e1d"/></radialGradient>
+  <linearGradient id="keyg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#4c3e40"/><stop offset="1" stop-color="#332a2b"/></linearGradient>
+  <filter id="sh" x="-20%" y="-20%" width="140%" height="140%"><feDropShadow dx="0" dy="4" stdDeviation="4" flood-opacity=".45"/></filter>
+ </defs>
+ <rect x="20" y="20" width="1710" height="1010" rx="46" fill="url(#bodyg)" stroke="#2c2c2f" stroke-width="3"/>
+ <!-- screen bezel -->
+ <rect x="470" y="78" width="360" height="360" rx="26" fill="#171719" stroke="#0d0d0e" stroke-width="3"/>
+ <!-- the button panel's recess -->
+ <rect x="944" y="300" width="632" height="214" rx="22" fill="#2e2e31"/>
+ <rect x="138" y="447" width="250" height="76" rx="16" fill="#2e2e31"/>
+ <!-- keys bed -->
+ <rect x="80" y="572" width="1590" height="392" rx="34" fill="#2a2223" stroke="#1b1617" stroke-width="3"/>
+ <g id="knobs"></g>
+ <g id="buttons"></g>
+ <g id="keys"></g>
+</svg>
+<canvas id="scr" width="480" height="480"></canvas>
+<div id="start"><button id="go" data-tip="Starts the sound. The engine is the same C code that will run on the FM-1.">Power on</button></div>
+</div>
+<div id="tip"></div>
+<script id="wasm" type="application/octet-stream">@@WASM@@</script>
+<script>
+{
+"use strict";
+const VERSION = "@@VERSION@@";
+/* ================================================================ engine (AudioWorklet) */
+const WORKLET = `
+class WW extends AudioWorkletProcessor {
+  constructor() {
+    super(); this.x = null; this.pk = [0, 0]; this.n = 0;
+    this.port.onmessage = async (ev) => {
+      const m = ev.data;
+      if (m.t === 'load') {
+        const { instance } = await WebAssembly.instantiate(m.bytes, {});
+        this.x = instance.exports; this.x.wa_init(sampleRate);
+        this.port.postMessage({ t: 'ready' }); return;
+      }
+      if (!this.x) return;
+      const x = this.x;
+      if (m.t === 'set') x.wa_set(m.id, m.v);
+      else if (m.t === 'on') x.wa_on(m.n, m.v);
+      else if (m.t === 'off') x.wa_off(m.n);
+      else if (m.t === 'bend') x.wa_bend(m.v);
+      else if (m.t === 'wheel') x.wa_wheel(m.v);
+      else if (m.t === 'preset') { x.wa_preset(m.i); this.sendAll(); }
+      else if (m.t === 'panic') { for (let n = 0; n < 128; n++) x.wa_off(n); }
+    };
+  }
+  sendAll() { const x = this.x, v = []; for (let i = 0; i < x.wa_nparams(); i++) v.push(x.wa_get(i)); this.port.postMessage({ t: 'params', v }); }
+  process(inp, out) {
+    const o = out[0]; if (!this.x) return true;
+    const x = this.x; x.wa_render();
+    const L = new Float32Array(x.memory.buffer, x.wa_left(), 128), R = new Float32Array(x.memory.buffer, x.wa_right(), 128);
+    o[0].set(L); if (o[1]) o[1].set(R);
+    for (let i = 0; i < 128; i++) { const a = Math.abs(L[i]), b = Math.abs(R[i]); if (a > this.pk[0]) this.pk[0] = a; if (b > this.pk[1]) this.pk[1] = b; }
+    if (++this.n >= 8) { const pr = []; for (let k = 0; k < 14; k++) pr.push(x.wa_probe(k)); this.port.postMessage({ t: 'pk', l: this.pk[0], r: this.pk[1], pr }); this.pk = [0, 0]; this.n = 0; }
+    return true;
+  }
+}
+registerProcessor('ww', WW);`;
+function b64(s) { const bin = atob(s.trim()); const u = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i); return u; }
+const BYTES = b64(document.getElementById("wasm").textContent);
+/* a second copy of the engine in the page, for parameter facts and the table waves the screen draws */
+const X = new WebAssembly.Instance(new WebAssembly.Module(BYTES), {}).exports;
+X.wa_init(44100);
+const cstr = p => { const m = new Uint8Array(X.memory.buffer); let s = ""; while (m[p]) s += String.fromCharCode(m[p++]); return s; };
+const P = [], K = {};
+for (let i = 0; i < X.wa_nparams(); i++) { const p = { i, key: cstr(X.wa_pkey(i)), name: cstr(X.wa_pname(i)), lo: X.wa_pmin(i), hi: X.wa_pmax(i), def: X.wa_pdef(i), step: X.wa_pstep(i) }; p.v = p.def; P.push(p); K[p.key] = p; }
+const TABLES = []; for (let i = 0; i < X.wa_ntables(); i++) TABLES.push(cstr(X.wa_tname(i)));
+const PRESETS = []; for (let i = 0; i < X.wa_npresets(); i++) PRESETS.push({ name: cstr(X.wa_preset_name(i)), cat: cstr(X.wa_preset_cat(i)) });
+
+/* ================================================================ names and formats */
+const DIVS = ["1/32", "1/16T", "1/16", "1/8T", "1/16D", "1/8", "1/4T", "1/8D", "1/4", "1/4D", "1/2", "1 bar", "2 bars"];
+const SRC = ["Off", "LFO 1", "LFO 2", "Env 2", "Velocity", "Mod wheel", "Pressure", "Key", "Random"];
+const DST = ["Off", "Pitch", "Position", "Cutoff", "Resonance", "Level", "Pan", "Detune", "Warp", "LFO1 rate", "LFO2 rate", "Sub"];
+const FILT = ["Off", "LP 12", "LP 24", "HP 12", "HP 24", "BP 12", "Notch", "Ladder 24", "Acid 18", "Dirty 12", "Mono Ladder", "Raw 12", "Morph", "Vowel", "Phaser", "DJ"];
+const ENUM = {
+  TABLE: TABLES, BTABLE: TABLES, WARP: ["Off", "Bend", "PWM", "Sync", "Fold", "Clip"],
+  UMODE: ["Classic", "Supersaw", "JP Super", "Octaves", "Power", "Minor"], FTYPE: FILT, BON: ["Off", "On"],
+  L1SHAPE: ["Sine", "Triangle", "Saw up", "Saw down", "Square", "S+H", "Smooth rnd"], L1SYNC: ["Free"].concat(DIVS), L1RETRIG: ["Free", "Per note"],
+  VMODE: ["Poly", "Mono", "Legato"], ARP: ["Off", "On"], ARPLATCH: ["Off", "On"],
+  ARPORD: ["Up", "Down", "Up-down", "Down-up", "As played", "Random", "Chord", "Up x2", "Outside-in", "Inside-out", "Pedal top", "Pedal bottom"],
+  ARPDIV: DIVS, DLDIV: DIVS, DRVTYPE: ["Tube", "Tape", "Hard"], CHMODE: ["1 voice", "2 voices", "3 voices"],
+  DLPING: ["Stereo", "Ping-pong"], OPTO: ["Off", "On"], OTTLOW: ["Skip", "On"], MB: ["Off", "On"], MBLOW: ["Off", "On"]
+};
+ENUM.L2SHAPE = ENUM.L1SHAPE; ENUM.L2SYNC = ENUM.L1SYNC; ENUM.L2RETRIG = ENUM.L1RETRIG;
+for (let m = 1; m <= 6; m++) { ENUM["M" + m + "S"] = SRC; ENUM["M" + m + "D"] = DST; }
+const HZ = ["CUT", "LOWCUT", "EQMF", "DSFREQ", "RVLOCUT", "MONOB", "L1RATE", "L2RATE", "CHRATE", "NOISEHP"];
+const MS = ["ATK", "HOLD", "DEC", "REL", "E2A", "E2D", "E2R", "GLIDE", "L1FADE", "L2FADE", "RVPRE", "DIVET"];
+const DB = ["EQLO", "EQMID", "EQHI", "MBIN", "CEIL", "MASTER"];
+const SHORT = { TABLE: "Table", POS: "Position", LEVEL: "Level", RND: "Phase rnd", WAMT: "Amount", SUB: "Sub", UNI: "Unison", UDET: "Detune", UMODE: "Mode",
+  UBLEND: "Blend", USPREAD: "Spread", BON: "Osc B", BTABLE: "Table", BPOS: "Position", BOCT: "Octave", BSEMI: "Semi", BFINE: "Fine", BLEVEL: "Level",
+  BUNI: "Unison", BUDET: "Detune", BPAN: "Pan", NOISE: "Noise", NOISEHP: "Low cut", NOISEW: "Width", DIVE: "Dive", DIVET: "Dive time", FTYPE: "Type",
+  CUT: "Cutoff", RES: "Reso", FDRIVE: "Drive", FSHAPE: "Shape", KTRK: "Key trk", FENV: "Env amt", FVEL: "Vel amt", ATK: "Attack", HOLD: "Hold",
+  DEC: "Decay", SUS: "Sustain", REL: "Release", ACURVE: "A curve", CURVE: "D curve", VELSENS: "Velocity", E2A: "Attack", E2D: "Decay", E2S: "Sustain", E2R: "Release",
+  L1SHAPE: "Shape", L1RATE: "Rate", L1SYNC: "Sync", L1RETRIG: "Restart", L1FADE: "Fade in", L2SHAPE: "Shape", L2RATE: "Rate", L2SYNC: "Sync", L2RETRIG: "Restart", L2FADE: "Fade in",
+  POLY: "Voices", VMODE: "Mode", GLIDE: "Glide", BENDR: "Bend", ARPORD: "Order", ARPDIV: "Rate", ARPOCT: "Octaves", ARPGATE: "Gate", ARPSWING: "Swing",
+  ARPLATCH: "Latch", ARPRHY: "Rhythm", ARP: "Arp", LOWCUT: "Low cut", EQLO: "Low", EQMF: "Mid freq", EQMID: "Mid", EQHI: "High", DRV: "Drive", DRVTYPE: "Type",
+  DRVTONE: "Tone", DRVMIX: "Mix", CHMIX: "Mix", CHRATE: "Rate", CHDEPTH: "Depth", CHMODE: "Voices", DLMIX: "Mix", DLDIV: "Time", DLFB: "Feedback",
+  DLTONE: "Tone", DLPING: "Mode", RVMIX: "Mix", RVSIZE: "Size", RVDAMP: "Damping", RVPRE: "Pre-dly", RVLOCUT: "Low cut", DSAMT: "Amount", DSFREQ: "Freq",
+  DSPINCH: "Pinch", OPTO: "Opto", OPPEAK: "Peak red", OPGAIN: "Gain", OPMIX: "Mix", OTT: "Depth", OTTUP: "Upward", OTTDN: "Downward", OTTLOW: "Low band",
+  MB: "Multiband", MBMIX: "Mix", MBIN: "Input", MBLOW: "Low band", MONOB: "Mono bass", WIDTH: "Width", CLIP: "Clipper", CEIL: "Ceiling", MASTER: "Master", TEMPO: "Tempo",
+  OCT: "Octave", SEMI: "Semi", FINE: "Fine", WARP: "Warp" };
+for (let m = 1; m <= 6; m++) { SHORT["M" + m + "S"] = "Source"; SHORT["M" + m + "D"] = "Target"; SHORT["M" + m + "A"] = "Amount"; }
+const SHARP = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+function fmt(p, v) {
+  if (ENUM[p.key]) return ENUM[p.key][Math.round(v)] ?? String(Math.round(v));
+  if (p.key === "ARPRHY") return "Rhythm " + (Math.round(v) + 1);
+  if (HZ.includes(p.key)) { if (p.key === "MONOB" && v < 1) return "Off"; return v >= 1000 ? (v / 1000).toFixed(v >= 10000 ? 1 : 2) + "k" : (v < 10 ? v.toFixed(2) : Math.round(v)) + (v >= 1000 ? "" : " Hz"); }
+  if (MS.includes(p.key)) return v >= 1000 ? (v / 1000).toFixed(2) + " s" : (v < 10 ? v.toFixed(1) : Math.round(v)) + " ms";
+  if (DB.includes(p.key)) return (v > 0 ? "+" : "") + v.toFixed(1) + " dB";
+  if (p.key === "FINE" || p.key === "BFINE") return Math.round(v) + " ct";
+  if (p.key === "TEMPO") return Math.round(v) + " BPM";
+  if (p.key === "DIVE") return (v > 0 ? "+" : "") + v.toFixed(1) + " st";
+  if (p.key === "WIDTH") return Math.round(v * 100) + "%";
+  if (p.key === "OPPEAK" || p.key === "OPGAIN") return Math.round(v);
+  if (p.step >= 1) return (v > 0 && p.lo < 0 ? "+" : "") + Math.round(v);
+  if (p.lo === 0 && p.hi <= 1) return Math.round(v * 100) + "%";
+  if (p.lo === -1 && p.hi === 1) return (v > 0 ? "+" : "") + Math.round(v * 100) + "%";
+  return v.toFixed(2);
+}
+const LOGK = HZ.concat(MS);
+const isLog = p => LOGK.includes(p.key) && p.hi / Math.max(p.lo, .01) >= 50;
+function toN(p, v) { if (isLog(p)) { const lo = Math.max(p.lo, .5); return Math.log(Math.max(v, lo) / lo) / Math.log(p.hi / lo); } return (v - p.lo) / (p.hi - p.lo); }
+function fromN(p, n) { n = Math.min(1, Math.max(0, n)); let v; if (isLog(p)) { const lo = Math.max(p.lo, .5); v = lo * Math.pow(p.hi / lo, n); if (p.lo === 0 && n < .003) v = 0; } else v = p.lo + n * (p.hi - p.lo); if (p.step >= 1) v = Math.round(v / p.step) * p.step; return Math.min(p.hi, Math.max(p.lo, v)); }
+
+/* ================================================================ the firmware's pages (what the screen shows; KNOB 1-4 edit the four columns) */
+const PAGES = {
+  EDIT: { color: "#6CC9F5", pages: [
+    ["OSC A", "TABLE POS OCT SEMI", "waveA"], ["OSC A", "LEVEL FINE RND SUB", "waveA"], ["WARP", "WARP WAMT NOISE NOISEHP", "warp"],
+    ["UNISON", "UNI UDET UMODE UBLEND", "unison"], ["UNISON", "USPREAD NOISEW DIVE DIVET", "unison"],
+    ["FILTER", "FTYPE CUT RES FDRIVE", "filter"], ["FILTER", "FSHAPE KTRK FENV FVEL", "filter"] ] },
+  SCL: { color: "#02EBBA", pages: [ ["OSC B", "BON BTABLE BPOS BOCT", "waveB"], ["OSC B", "BSEMI BFINE BLEVEL BPAN", "waveB"], ["OSC B", "BUNI BUDET", "waveB"] ] },
+  ENV: { color: "#FFD100", pages: [ ["AMP ENV", "ATK HOLD DEC SUS", "env1"], ["AMP ENV", "REL ACURVE CURVE VELSENS", "env1"], ["ENV 2", "E2A E2D E2S E2R", "env2"] ] },
+  LFO: { color: "#FF9000", pages: [ ["LFO 1", "L1SHAPE L1RATE L1SYNC L1RETRIG", "lfo1"], ["LFO 2", "L2SHAPE L2RATE L2SYNC L2RETRIG", "lfo2"], ["LFO FADE", "L1FADE L2FADE", "lfo1"],
+    ["MOD 1", "M1S M1D M1A", "mod1"], ["MOD 2", "M2S M2D M2A", "mod2"], ["MOD 3", "M3S M3D M3A", "mod3"], ["MOD 4", "M4S M4D M4A", "mod4"], ["MOD 5", "M5S M5D M5A", "mod5"], ["MOD 6", "M6S M6D M6A", "mod6"] ] },
+  FX: { color: "#FF1383", pages: [ ["EQ", "LOWCUT EQLO EQMID EQHI", "eq"], ["EQ / DRIVE", "EQMF DRV DRVTYPE DRVTONE", "drive"], ["DRIVE / CHORUS", "DRVMIX CHMIX CHRATE CHDEPTH", "chorus"],
+    ["CHORUS / DELAY", "CHMODE DLMIX DLDIV DLFB", "delay"], ["DELAY / REVERB", "DLTONE DLPING RVMIX RVSIZE", "reverb"], ["REVERB", "RVDAMP RVPRE RVLOCUT", "reverb"],
+    ["DISPERSER", "DSAMT DSFREQ DSPINCH", "disp"], ["OPTO", "OPTO OPPEAK OPGAIN OPMIX", "opto"], ["OTT", "OTT OTTUP OTTDN OTTLOW", "ott"], ["MULTIBAND", "MB MBMIX MBIN MBLOW", "mb"] ] },
+  GLO: { color: "#774BF9", pages: [ ["VOICE", "POLY VMODE GLIDE BENDR", "voices"], ["OUTPUT", "MONOB WIDTH CLIP CEIL", "out"] ] },
+  ARP: { color: "#A43DFF", pages: [ ["ARP", "ARPORD ARPDIV ARPOCT ARPGATE", "arp"], ["ARP", "ARPSWING ARPLATCH ARPRHY ARP", "arp"] ] },
+  HOME: { color: "#efe8ff", pages: [ ["HOME", "", "home"] ] }
+};
+for (const g in PAGES) for (const pg of PAGES[g].pages) pg[1] = pg[1] ? pg[1].split(" ") : [];
+let group = "HOME", sub = 0, touched = -1, touchT = 0, msg = "", msgT = 0;
+
+/* ================================================================ audio */
+let ac = null, node = null; const live = { l: 0, r: 0, hl: 0, hr: 0, pr: new Array(14).fill(0) };
+const send = m => { if (node) node.port.postMessage(m); };
+function setParam(p, v, fromEngine) {
+  v = Math.min(p.hi, Math.max(p.lo, v)); p.v = v;
+  X.wa_set(p.i, v);                                    /* the page's copy follows, for the drawings */
+  if (!fromEngine) send({ t: "set", id: p.i, v });
+  if (p.key === "TABLE") X.wa_build_table(Math.round(v));
+  if (p.key === "BTABLE" || p.key === "BPOS") X.wa_build_bframe(Math.round(K.BTABLE.v), K.BPOS.v, 0);
+  if (p.key === "ARP") drawButtons();
+}
+document.getElementById("go").onclick = async () => {
+  ac = new AudioContext({ sampleRate: 44100, latencyHint: "interactive" });
+  try { await ac.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET], { type: "application/javascript" }))); }
+  catch (err) { await ac.audioWorklet.addModule("data:application/javascript;base64," + btoa(WORKLET)); }
+  node = new AudioWorkletNode(ac, "ww", { numberOfInputs: 0, outputChannelCount: [2] });
+  node.connect(ac.destination);
+  node.port.onmessage = ev => {
+    const m = ev.data;
+    if (m.t === "ready") loadPreset(1);
+    else if (m.t === "params") { m.v.forEach((v, i) => setParam(P[i], v, true)); X.wa_build_table(Math.round(K.TABLE.v)); X.wa_build_bframe(Math.round(K.BTABLE.v), K.BPOS.v, 0); drawButtons(); }
+    else if (m.t === "pk") { live.l = Math.max(m.l, live.l * .8); live.r = Math.max(m.r, live.r * .8); live.hl = Math.max(live.hl, m.l); live.hr = Math.max(live.hr, m.r); live.pr = m.pr; }
+  };
+  node.port.postMessage({ t: "load", bytes: BYTES });
+  await ac.resume();
+  document.getElementById("start").style.display = "none";
+};
+let cur = 1;
+function loadPreset(i) { cur = (i + PRESETS.length) % PRESETS.length; send({ t: "preset", i: cur }); flash(PRESETS[cur].name); }
+function flash(s) { msg = s; msgT = performance.now(); }
+
+/* ================================================================ the unit: knobs, buttons, keys (positions measured on the FM-1) */
+const NS = "http://www.w3.org/2000/svg";
+const el = (n, a, parent) => { const e = document.createElementNS(NS, n); for (const k in a) e.setAttribute(k, a[k]); if (parent) parent.appendChild(e); return e; };
+const KNOBS = [
+  { id: "MASTER", x: 171, y: 177, pot: true, tip: "MASTER: output level. A pot with an end stop, as on the FM-1." },
+  { id: "SELECT", x: 346, y: 178, tip: "SELECT: tempo (for the arp, synced LFOs and the delay). MIDI clock overrides it." },
+  { id: "PRESETS", x: 165, y: 348, tip: "PRESETS: turn to step through the presets; the screen shows the name." },
+  { id: "ALGORITHM", x: 340, y: 349, tip: "ALGORITHM: the wavetable of oscillator A (28 tables)." },
+  { id: "KNOB 1", x: 969, y: 175, col: 0, tip: "KNOB 1: the first column on the screen." },
+  { id: "KNOB 2", x: 1155, y: 176, col: 1, tip: "KNOB 2: the second column on the screen." },
+  { id: "KNOB 3", x: 1341, y: 175, col: 2, tip: "KNOB 3: the third column on the screen." },
+  { id: "KNOB 4", x: 1527, y: 174, col: 3, tip: "KNOB 4: the fourth column on the screen." }
+];
+const BUTTONS = [
+  { id: "FX", x: 999, y: 356, tip: "FX: EQ, drive, chorus, delay, reverb, disperser, opto, OTT, multiband. Press again for the next page." },
+  { id: "SCL", x: 1103, y: 355, tip: "SCL: oscillator B (its own table, octave, level, unison). Press again for the next page." },
+  { id: "ENV", x: 1207, y: 355, tip: "ENV: the amp envelope and envelope 2. Press again for the next page." },
+  { id: "LFO", x: 1311, y: 355, tip: "LFO: LFO 1, LFO 2 and the six modulation slots. Press again for the next page." },
+  { id: "EDIT", x: 1415, y: 354, tip: "EDIT: oscillator A, warp, unison, noise, pitch dive and the filter. Press again for the next page." },
+  { id: "GLO", x: 1519, y: 354, tip: "GLO: voices, glide, bend range and the output stage. Press again for the next page." },
+  { id: "HOME", x: 1000, y: 459, tip: "HOME: the preset, its tables, the output meter." },
+  { id: "SAVE", x: 1105, y: 458, tip: "SAVE: keeps the sound in a user slot (this page keeps it in the browser)." },
+  { id: "ARP", x: 1209, y: 458, tip: "ARP: arp on or off. Hold it for the arp pages." },
+  { id: "SEQ", x: 1313, y: 457, tip: "SEQ: not used by WhiskerWave FM1 yet." },
+  { id: "PLAY", x: 1417, y: 457, tip: "PLAY: arp hold (latch): the chord keeps playing after you let go." },
+  { id: "REC", x: 1521, y: 457, tip: "REC: all notes off." }
+];
+const kstate = {};
+function knobAngle(k) {
+  if (k.pot) return -135 + 270 * toN(K.MASTER, K.MASTER.v);
+  return (kstate[k.id] || 0);
+}
+function drawKnobs() {
+  const g = document.getElementById("knobs"); g.innerHTML = "";
+  for (const k of KNOBS) {
+    const gg = el("g", { class: "kn", "data-tip": k.tip, "data-k": k.id }, g);
+    el("text", { x: k.x, y: k.y - 74, "text-anchor": "middle", "font-size": "19", "font-weight": "600", fill: "#d8cdf0", "letter-spacing": "1" }, gg).textContent = k.id;
+    el("circle", { cx: k.x, cy: k.y + 4, r: 50, fill: "#000", opacity: .35 }, gg);
+    el("circle", { cx: k.x, cy: k.y, r: 47, fill: "url(#knobg)", stroke: "#141312", "stroke-width": 2 }, gg);
+    for (let i = 0; i < 24; i++) { const a = i / 24 * Math.PI * 2; el("line", { x1: k.x + Math.cos(a) * 40, y1: k.y + Math.sin(a) * 40, x2: k.x + Math.cos(a) * 46, y2: k.y + Math.sin(a) * 46, stroke: "#2a2928", "stroke-width": 3 }, gg); }
+    const a = (knobAngle(k) - 90) * Math.PI / 180;
+    el("line", { x1: k.x + Math.cos(a) * 12, y1: k.y + Math.sin(a) * 12, x2: k.x + Math.cos(a) * 38, y2: k.y + Math.sin(a) * 38, stroke: "#efe8ff", "stroke-width": 6, "stroke-linecap": "round" }, gg);
+    if (k.col !== undefined) {
+      const key = pageKeys()[k.col];
+      el("text", { x: k.x, y: k.y + 78, "text-anchor": "middle", "font-size": "17", fill: PAGES[group].color }, gg).textContent = key ? SHORT[key] || K[key].name : "";
+    }
+  }
+}
+function drawButtons() {
+  const g = document.getElementById("buttons"); g.innerHTML = "";
+  for (const b of BUTTONS) {
+    const on = (b.id === group) || (b.id === "ARP" && K.ARP.v >= .5) || (b.id === "PLAY" && K.ARPLATCH.v >= .5);
+    const col = b.id === "PLAY" ? "#7CE08A" : b.id === "REC" ? "#FF5A6E" : (PAGES[b.id] ? PAGES[b.id].color : "#d8cdf0");
+    const gg = el("g", { class: "btn", "data-tip": b.tip, "data-b": b.id }, g);
+    el("rect", { x: b.x - 37, y: b.y - 37, width: 74, height: 74, rx: 12, fill: on ? "#55505e" : "#4a4a4e", stroke: on ? col : "#2a2a2d", "stroke-width": on ? 4 : 2, filter: "url(#sh)" }, gg);
+    el("text", { x: b.x, y: b.y + 7, "text-anchor": "middle", "font-size": "19", "font-weight": "700", fill: on ? col : "#cfc3ea" }, gg).textContent = b.id === "PLAY" ? "PLAY" : b.id;
+  }
+  for (const o of [{ id: "OCT-", x: 197, y: 485 }, { id: "OCT+", x: 327, y: 484 }]) {
+    const gg = el("g", { class: "btn", "data-tip": o.id === "OCT-" ? "OCT-: the keys an octave down (both together: back to the middle)." : "OCT+: the keys an octave up (both together: back to the middle).", "data-b": o.id }, g);
+    el("rect", { x: o.x - 44, y: o.y - 24, width: 88, height: 48, rx: 10, fill: "#4a4a4e", stroke: "#2a2a2d", "stroke-width": 2, filter: "url(#sh)" }, gg);
+    el("text", { x: o.x, y: o.y + 7, "text-anchor": "middle", "font-size": "19", "font-weight": "700", fill: "#cfc3ea" }, gg).textContent = o.id === "OCT-" ? "OCT−" : "OCT+";
+  }
+  drawKnobs();
+}
+/* keys: F3 to G5, 16 white pads below, 11 black pads above */
+const WHITE = [], BLACK = [];
+{ const base = 53; let w = 0; for (let n = base; n <= 79; n++) { const black = [1, 3, 6, 8, 10].includes(n % 12); if (!black) { WHITE.push({ n, x: 140 + 97.5 * w }); w++; } else BLACK.push({ n, x: 140 + 97.5 * (w - .5) }); } }
+let oct = 0; const down = new Set();
+function drawKeys() {
+  const g = document.getElementById("keys"); g.innerHTML = "";
+  for (const k of BLACK) { const on = down.has(k.n + oct * 12); el("rect", { class: "key", "data-n": k.n, x: k.x - 30, y: 598, width: 60, height: 150, rx: 30, fill: on ? "#FF1383" : "url(#keyg)", stroke: "#1b1617", "stroke-width": 3 }, g); el("rect", { x: k.x - 3, y: 622, width: 6, height: 70, rx: 3, fill: on ? "#ffd0e4" : "#6b5a5c", "pointer-events": "none" }, g); }
+  for (const k of WHITE) { const on = down.has(k.n + oct * 12); el("rect", { class: "key", "data-n": k.n, x: k.x - 42, y: 772, width: 84, height: 170, rx: 38, fill: on ? "#A43DFF" : "url(#keyg)", stroke: "#1b1617", "stroke-width": 3 }, g); el("rect", { x: k.x - 3, y: 800, width: 6, height: 90, rx: 3, fill: on ? "#ecd9ff" : "#6b5a5c", "pointer-events": "none" }, g);
+    if (k.n % 12 === 0) el("text", { x: k.x, y: 930, "text-anchor": "middle", "font-size": "17", fill: "#cfc3ea", "pointer-events": "none" }, g).textContent = "C" + (Math.floor(k.n / 12) - 1 + oct); }
+}
+function noteOn(n, v) { if (n < 0 || n > 127) return; down.add(n); send({ t: "on", n, v }); drawKeys(); }
+function noteOff(n) { down.delete(n); send({ t: "off", n }); drawKeys(); }
+
+/* ================================================================ input on the unit */
+const svg = document.getElementById("dev");
+function svgPt(e) { const r = svg.getBoundingClientRect(); return { x: (e.clientX - r.left) / r.width * 1750, y: (e.clientY - r.top) / r.height * 1050 }; }
+const keyPtr = new Map(); let drag = null, holdT = 0;
+function pageKeys() { const pg = PAGES[group].pages[sub]; return pg[1]; }
+function turn(id, clicks) {
+  if (id === "MASTER") { setParam(K.MASTER, fromN(K.MASTER, toN(K.MASTER, K.MASTER.v) + clicks / 120)); return; }
+  kstate[id] = (kstate[id] || 0) + clicks * 7.5;
+  if (id === "SELECT") { setParam(K.TEMPO, Math.round(K.TEMPO.v + clicks)); touchShow(K.TEMPO); return; }
+  if (id === "PRESETS") { if (clicks) loadPreset(cur + Math.sign(clicks)); return; }
+  if (id === "ALGORITHM") { setParam(K.TABLE, K.TABLE.v + Math.sign(clicks)); touchShow(K.TABLE); return; }
+  const kn = KNOBS.find(k => k.id === id); const key = pageKeys()[kn.col]; if (!key) return;
+  const p = K[key]; touched = kn.col; touchT = performance.now();
+  if (p.step >= 1) { const steps = p.hi - p.lo; const per = steps <= 16 ? 1 : steps <= 60 ? 1 : 2; setParam(p, p.v + Math.sign(clicks) * per * Math.max(1, Math.round(Math.abs(clicks) / 2))); }
+  else setParam(p, fromN(p, toN(p, p.v) + clicks / 160));
+}
+function touchShow(p) { flash(p.name + "  " + fmt(p, p.v)); }
+svg.addEventListener("pointerdown", e => {
+  if (!node) return;
+  const t = e.target.closest("[data-k],[data-b],.key"); if (!t) return;
+  hideTip(); svg.setPointerCapture(e.pointerId);
+  if (t.classList.contains("key")) { const n = +t.dataset.n + oct * 12, pt = svgPt(e); const r = t.getBBox(); const vel = Math.min(1, .45 + .6 * (pt.y - r.y) / r.height); keyPtr.set(e.pointerId, n); noteOn(n, vel); return; }
+  if (t.dataset.k) { drag = { id: t.dataset.k, y: e.clientY, acc: 0, pid: e.pointerId }; return; }
+  const b = t.dataset.b; pressButton(b, e.pointerId);
+});
+svg.addEventListener("pointermove", e => {
+  if (drag && drag.pid === e.pointerId) { const sc = stageScale(); drag.acc += (drag.y - e.clientY) / sc / 6; drag.y = e.clientY; const c = Math.trunc(drag.acc); if (c) { drag.acc -= c; turn(drag.id, e.shiftKey ? c / 4 : c); drawKnobs(); } return; }
+  if (keyPtr.has(e.pointerId)) { const t = document.elementFromPoint(e.clientX, e.clientY); const k = t && t.closest && t.closest(".key"); if (k) { const n = +k.dataset.n + oct * 12; if (n !== keyPtr.get(e.pointerId)) { noteOff(keyPtr.get(e.pointerId)); keyPtr.set(e.pointerId, n); noteOn(n, .8); } } }
+});
+const release = e => { if (drag && drag.pid === e.pointerId) drag = null; if (keyPtr.has(e.pointerId)) { noteOff(keyPtr.get(e.pointerId)); keyPtr.delete(e.pointerId); } releaseButton(e.pointerId); };
+svg.addEventListener("pointerup", release); svg.addEventListener("pointercancel", release);
+svg.addEventListener("wheel", e => { const t = e.target.closest("[data-k]"); if (!t || !node) return; e.preventDefault(); turn(t.dataset.k, e.deltaY < 0 ? 1 : -1); drawKnobs(); }, { passive: false });
+let pressed = null;
+function pressButton(b, pid) {
+  pressed = { b, pid, t: performance.now(), held: false };
+  if (b === "ARP") { holdT = setTimeout(() => { pressed.held = true; group = "ARP"; sub = 0; drawButtons(); }, 450); return; }
+  if (b === "OCT-" || b === "OCT+") { const both = otherOct(b); if (both) { setOct(0); return; } setOct(oct + (b === "OCT+" ? 1 : -1)); octDown.add(b); return; }
+  if (b === "REC") { send({ t: "panic" }); down.clear(); drawKeys(); flash("All notes off"); return; }
+  if (b === "PLAY") { setParam(K.ARPLATCH, K.ARPLATCH.v >= .5 ? 0 : 1); flash("Arp hold " + (K.ARPLATCH.v >= .5 ? "on" : "off")); drawButtons(); return; }
+  if (b === "SAVE") { try { localStorage.setItem("wwfm1.user1", JSON.stringify(P.map(p => p.v))); flash("Saved to user slot 1"); } catch (err) { flash("Saved (this browser keeps nothing)"); } return; }
+  if (b === "SEQ") { flash("SEQ: not used yet"); return; }
+  if (PAGES[b]) { if (group === b) sub = (sub + 1) % PAGES[b].pages.length; else { group = b; sub = 0; } touched = -1; drawButtons(); }
+}
+const octDown = new Set();
+function otherOct(b) { return octDown.has(b === "OCT+" ? "OCT-" : "OCT+"); }
+function releaseButton(pid) {
+  if (!pressed || pressed.pid !== pid) return;
+  if (pressed.b === "ARP") { clearTimeout(holdT); if (!pressed.held) { setParam(K.ARP, K.ARP.v >= .5 ? 0 : 1); flash("Arp " + (K.ARP.v >= .5 ? "on" : "off")); drawButtons(); } }
+  if (pressed.b === "OCT-" || pressed.b === "OCT+") octDown.delete(pressed.b);
+  pressed = null;
+}
+function setOct(o) { o = Math.max(-3, Math.min(3, o)); if (o === oct) return; send({ t: "panic" }); down.clear(); oct = o; flash("Octave " + (o > 0 ? "+" : "") + o); drawKeys(); }
+
+/* computer keys and MIDI */
+const KEYMAP = "awsedftgyhujkolp;'"; const kd = new Map();
+window.addEventListener("keydown", e => {
+  if (e.repeat || e.metaKey || e.ctrlKey || !node) return;
+  const k = e.key.toLowerCase();
+  if (k === "z") { setOct(oct - 1); return; } if (k === "x") { setOct(oct + 1); return; }
+  const i = KEYMAP.indexOf(k); if (i < 0) return; const n = 60 + oct * 12 + i; kd.set(k, n); noteOn(n, .85);
+});
+window.addEventListener("keyup", e => { const k = e.key.toLowerCase(); if (kd.has(k)) { noteOff(kd.get(k)); kd.delete(k); } });
+async function midiOn() {
+  if (!navigator.requestMIDIAccess) return;
+  try {
+    const acc = await navigator.requestMIDIAccess();
+    const hook = () => acc.inputs.forEach(inp => { inp.onmidimessage = ev => { const [s, a, b] = ev.data, t = s & 0xF0;
+      if (t === 0x90 && b > 0) noteOn(a, b / 127); else if (t === 0x80 || (t === 0x90 && b === 0)) noteOff(a);
+      else if (t === 0xB0 && a === 1) send({ t: "wheel", v: b / 127 }); else if (t === 0xE0) send({ t: "bend", v: ((b << 7 | a) - 8192) / 8192 }); }; });
+    hook(); acc.onstatechange = hook;
+  } catch (err) { /* not allowed: the unit's keys still play */ }
+}
+document.getElementById("go").addEventListener("click", midiOn);
+
+/* ================================================================ the screen: 240 x 240, drawn at 2x */
+const cv = document.getElementById("scr"), g = cv.getContext("2d");
+g.scale(2, 2);
+const C = { bg: "#0d0820", panel: "#1a1030", line: "#2c1f4a", text: "#efe8ff", dim: "#b9a8e6", grid: "#3a2a5c", sky: "#6CC9F5", mint: "#02EBBA", yel: "#FFD100", org: "#FF9000", pink: "#FF1383", orchid: "#A43DFF", peri: "#774BF9", lil: "#CD92FE" };
+const F = (sz, w) => (w || 500) + " " + sz + "px system-ui,-apple-system,Segoe UI,Roboto,sans-serif";
+function txt(s, x, y, sz, col, al, w) { g.font = F(sz, w); g.fillStyle = col; g.textAlign = al || "left"; g.fillText(s, x, y); }
+const GX = 6, GY = 24, GW = 228, GH = 120;           /* the graph area */
+function frameWave(ptr, pos, level) {             /* one cycle of a frame at a position, from the page's engine memory */
+  const m = new Int16Array(X.memory.buffer), off = X.wa_lev_off(level), n = X.wa_lev_size(level), st = X.wa_frame_stride();
+  const fi = pos * 31, f0 = Math.min(30, Math.floor(fi)), w = fi - f0, a = ptr / 2 + f0 * st + off, b = a + st, out = new Float32Array(n);
+  for (let i = 0; i < n; i++) out[i] = (m[a + i] + (m[b + i] - m[a + i]) * w) / 32768;
+  return out;
+}
+function bframe() { const m = new Int16Array(X.memory.buffer), off = X.wa_lev_off(0), n = X.wa_lev_size(0), a = X.wa_bram(0) / 2 + off, out = new Float32Array(n); for (let i = 0; i < n; i++) out[i] = m[a + i] / 32768; return out; }
+function plotWave(w, col, x0, y0, ww, hh, warpFn) {
+  let mx = 1e-6; const n = 200, ys = new Float32Array(n);
+  for (let i = 0; i < n; i++) { let ph = i / n; const v = warpFn ? warpFn(ph, w) : w[Math.floor(ph * w.length) % w.length]; ys[i] = v; mx = Math.max(mx, Math.abs(v)); }
+  g.strokeStyle = C.grid; g.lineWidth = 1; g.beginPath(); g.moveTo(x0, y0 + hh / 2); g.lineTo(x0 + ww, y0 + hh / 2); g.stroke();
+  g.strokeStyle = col; g.lineWidth = 1.6; g.beginPath();
+  for (let i = 0; i < n; i++) { const x = x0 + ww * i / (n - 1), y = y0 + hh / 2 - ys[i] / mx * hh * .45; i ? g.lineTo(x, y) : g.moveTo(x, y); }
+  g.stroke();
+}
+function rd(w, ph) { ph -= Math.floor(ph); const x = ph * w.length, i = Math.floor(x), f = x - i; return w[i % w.length] * (1 - f) + w[(i + 1) % w.length] * f; }
+function warpFn(kind, a) {
+  if (kind === 1) { const m = .5 + .45 * a; return (ph, w) => rd(w, ph < m ? ph * .5 / m : .5 + (ph - m) * .5 / (1 - m)); }
+  if (kind === 2) { const d = .5 - .48 * a; return (ph, w) => (rd(w, ph) - rd(w, ph + d)) * .5; }
+  if (kind === 3) { const r = 1 + 7 * a; return (ph, w) => rd(w, ph * r); }
+  if (kind === 4) { const gg = 1 + 7 * a; return (ph, w) => { const x = rd(w, ph) * gg; let u = (x + 1) * .25; u -= Math.floor(u); return 1 - 4 * Math.abs(u - .5); }; }
+  if (kind === 5) { const gg = 1 + 7 * a; return (ph, w) => Math.max(-1, Math.min(1, rd(w, ph) * gg)); }
+  return null;
+}
+function dbGrid(x0, y0, ww, hh, top, bot, ticks, col) {
+  g.font = F(7); g.textAlign = "right";
+  for (const d of ticks) { const y = y0 + (top - d) / (top - bot) * hh; g.strokeStyle = C.grid; g.lineWidth = .7; g.beginPath(); g.moveTo(x0, y); g.lineTo(x0 + ww, y); g.stroke(); g.fillStyle = col || C.lil; g.fillText(d + "", x0 - 2, y + 2.5); }
+}
+const fx = f => GX + 16 + (GW - 18) * Math.log(f / 20) / Math.log(1000);
+function freqAxis(y) { g.font = F(7); g.textAlign = "center"; g.fillStyle = C.lil; for (const [f, l] of [[100, "100"], [1000, "1k"], [10000, "10k"]]) { g.fillText(l, fx(f), y); g.strokeStyle = C.grid; g.beginPath(); g.moveTo(fx(f), GY + 2); g.lineTo(fx(f), GY + GH - 10); g.stroke(); } }
+function curve(fn, top, bot, col, fill) {
+  const hh = GH - 14; g.beginPath();
+  for (let i = 0; i <= 120; i++) { const f = 20 * Math.pow(1000, i / 120), db = Math.max(bot, Math.min(top, fn(f))), x = fx(f), y = GY + 2 + (top - db) / (top - bot) * hh; i ? g.lineTo(x, y) : g.moveTo(x, y); }
+  g.strokeStyle = col; g.lineWidth = 1.6; g.stroke();
+  if (fill) { g.lineTo(fx(20000), GY + 2 + hh); g.lineTo(fx(20), GY + 2 + hh); g.closePath(); g.fillStyle = fill; g.fill(); }
+}
+/* biquad magnitude (RBJ), in dB, for the drawings */
+function bqDb(type, f0, q, gdb, f) {
+  const sr = 44100, w0 = 2 * Math.PI * f0 / sr, c = Math.cos(w0), al = Math.sin(w0) / (2 * q), A = Math.pow(10, gdb / 40);
+  let b0, b1, b2, a0, a1, a2;
+  if (type === "lp") { b0 = (1 - c) / 2; b1 = 1 - c; b2 = b0; a0 = 1 + al; a1 = -2 * c; a2 = 1 - al; }
+  else if (type === "hp") { b0 = (1 + c) / 2; b1 = -(1 + c); b2 = b0; a0 = 1 + al; a1 = -2 * c; a2 = 1 - al; }
+  else if (type === "bp") { b0 = al; b1 = 0; b2 = -al; a0 = 1 + al; a1 = -2 * c; a2 = 1 - al; }
+  else if (type === "notch") { b0 = 1; b1 = -2 * c; b2 = 1; a0 = 1 + al; a1 = -2 * c; a2 = 1 - al; }
+  else if (type === "peak") { b0 = 1 + al * A; b1 = -2 * c; b2 = 1 - al * A; a0 = 1 + al / A; a1 = -2 * c; a2 = 1 - al / A; }
+  else if (type === "ls") { const s = 2 * Math.sqrt(A) * al; b0 = A * ((A + 1) - (A - 1) * c + s); b1 = 2 * A * ((A - 1) - (A + 1) * c); b2 = A * ((A + 1) - (A - 1) * c - s); a0 = (A + 1) + (A - 1) * c + s; a1 = -2 * ((A - 1) + (A + 1) * c); a2 = (A + 1) + (A - 1) * c - s; }
+  else { const s = 2 * Math.sqrt(A) * al; b0 = A * ((A + 1) + (A - 1) * c + s); b1 = -2 * A * ((A - 1) + (A + 1) * c); b2 = A * ((A + 1) + (A - 1) * c - s); a0 = (A + 1) - (A - 1) * c + s; a1 = 2 * ((A - 1) - (A + 1) * c); a2 = (A + 1) - (A - 1) * c - s; }
+  const w = 2 * Math.PI * f / sr, cr = Math.cos(w), ci = -Math.sin(w), c2r = Math.cos(2 * w), c2i = -Math.sin(2 * w);
+  const nr = b0 + b1 * cr + b2 * c2r, ni = b1 * ci + b2 * c2i, dr = a0 + a1 * cr + a2 * c2r, di = a1 * ci + a2 * c2i;
+  return 10 * Math.log10((nr * nr + ni * ni) / (dr * dr + di * di) + 1e-20);
+}
+function filterDb(f) {
+  const t = Math.round(K.FTYPE.v), fc = K.CUT.v, r = K.RES.v, q = Math.max(.5, .7 + r * 8);
+  switch (t) {
+    case 0: return 0;
+    case 1: case 11: return bqDb("lp", fc, q, 0, f);
+    case 2: case 7: case 8: case 10: return bqDb("lp", fc, .7, 0, f) + bqDb("lp", fc, q, 0, f);
+    case 9: return bqDb("lp", fc, q, 0, f);
+    case 3: return bqDb("hp", fc, q, 0, f);
+    case 4: return bqDb("hp", fc, .7, 0, f) + bqDb("hp", fc, q, 0, f);
+    case 5: return bqDb("bp", fc, q, 0, f) + 6;
+    case 6: return bqDb("notch", fc, Math.max(.4, q * .5), 0, f);
+    case 12: { const m = K.FSHAPE.v; return m < .5 ? bqDb("lp", fc, q, 0, f) * (1 - 2 * m) + (bqDb("bp", fc, q, 0, f) + 6) * 2 * m : (bqDb("bp", fc, q, 0, f) + 6) * (2 - 2 * m) + bqDb("hp", fc, q, 0, f) * (2 * m - 1); }
+    case 13: return Math.max(bqDb("bp", fc * .7, 6, 0, f), bqDb("bp", fc * 1.6, 6, 0, f) - 2, bqDb("bp", fc * 3, 6, 0, f) - 5) + 6;
+    case 14: return -3 * Math.abs(Math.sin(Math.log2(f / fc) * 2));
+    case 15: return K.CUT.v < 632 ? bqDb("lp", fc * 20, q, 0, f) : bqDb("hp", fc / 20, q, 0, f);
+  }
+  return 0;
+}
+function lfoAt(shape, ph) { ph -= Math.floor(ph); switch (shape) { case 0: return Math.sin(2 * Math.PI * ph); case 1: return 1 - 4 * Math.abs(ph - .5); case 2: return 2 * ph - 1; case 3: return 1 - 2 * ph; case 4: return ph < .5 ? 1 : -1; case 5: return [.6, -.3, .9, -.8, .2, -.5, .4, -1][Math.floor(ph * 8)]; default: return Math.sin(2 * Math.PI * ph) * .6 + Math.sin(6 * Math.PI * ph + 1) * .4; } }
+function envPlot(a, h, d, s, r, col, liveV) {
+  const tot = a + h + d + r + 400, x = t => GX + 4 + (GW - 8) * t / tot, y = v => GY + GH - 8 - v * (GH - 16);
+  const cv2 = (t, c) => c >= 0 ? Math.pow(t, 1 + c * 3) : 1 - Math.pow(1 - t, 1 - c * 3);
+  g.strokeStyle = col; g.lineWidth = 1.8; g.beginPath(); g.moveTo(x(0), y(0));
+  for (let i = 1; i <= 20; i++) g.lineTo(x(a * i / 20), y(i / 20));
+  g.lineTo(x(a + h), y(1));
+  const c = K.CURVE.v;
+  for (let i = 1; i <= 20; i++) g.lineTo(x(a + h + d * i / 20), y(1 - (1 - s) * cv2(i / 20, -c)));
+  g.lineTo(x(a + h + d + 400), y(s));
+  for (let i = 1; i <= 20; i++) g.lineTo(x(a + h + d + 400 + r * i / 20), y(s * (1 - cv2(i / 20, -c))));
+  g.stroke();
+  g.font = F(7); g.fillStyle = C.lil; g.textAlign = "left"; g.fillText("1.0", GX, y(1) + 3); g.fillText("0", GX, y(0) - 2);
+  if (liveV !== undefined) { g.fillStyle = C.text; g.fillRect(GX + GW - 14, y(liveV) - 1.5, 10, 3); }
+}
+function meterV(x, y, w, h, db, col, label) {        /* a vertical meter: dB from -48 to 0 */
+  g.fillStyle = C.panel; g.fillRect(x, y, w, h);
+  const v = Math.max(0, Math.min(1, (db + 48) / 48)); g.fillStyle = col; g.fillRect(x, y + h * (1 - v), w, h * v);
+  if (label) txt(label, x + w / 2, y + h + 9, 7, C.lil, "center");
+}
+function grMeter(x, y, w, h, gr, col, label, range) {  /* gain change, dB, from 0 down (or up) */
+  range = range || 24; g.fillStyle = C.panel; g.fillRect(x, y, w, h);
+  const mid = y + (gr > 0 ? h * .5 : 0), v = Math.min(1, Math.abs(gr) / range);
+  g.fillStyle = col; if (gr < 0) g.fillRect(x, y, w, h * v); else g.fillRect(x, y + h * .5 - h * .5 * v, w, h * .5 * v);
+  txt((gr > 0 ? "+" : "") + gr.toFixed(1), x + w / 2, y + h + 9, 7, C.text, "center"); if (label) txt(label, x + w / 2, y - 3, 7, C.lil, "center");
+}
+const RHY = [0xFFFF, 0x5555, 0x7777, 0xEEEE, 0xDDDD, 0xBBBB, 0x6DB6, 0xB6DB, 0x5B5B, 0xEDED, 0x7575, 0xD7D7, 0x3333, 0xCCCC, 0x9999, 0x1111, 0x8F8F, 0xF0F0, 0x0F0F, 0x7E7E, 0xAD5A, 0x56B5, 0xF77F, 0x5F5F];
+const DIVB = [.125, 1 / 6, .25, 1 / 3, .375, .5, 2 / 3, .75, 1, 1.5, 2, 4, 8];
+function graph(kind, col) {
+  const pr = live.pr;
+  if (kind === "waveA" || kind === "home") {
+    const w = frameWave(X.wa_ram(), K.POS.v, 0);
+    plotWave(w, col, GX + 4, GY + 4, GW - 8, kind === "home" ? 64 : GH - 24);
+    if (kind !== "home") { txt(TABLES[Math.round(K.TABLE.v)] || "", GX + 4, GY + GH - 6, 8, C.dim); txt("frame " + (1 + Math.round(K.POS.v * 31)) + " / 32", GX + GW - 4, GY + GH - 6, 8, C.dim, "right"); }
+  } else if (kind === "waveB") {
+    if (K.BON.v < .5) { txt("Oscillator B is off", 120, GY + 60, 11, C.dim, "center"); return; }
+    plotWave(bframe(), col, GX + 4, GY + 4, GW - 8, GH - 24);
+    txt(TABLES[Math.round(K.BTABLE.v)] || "", GX + 4, GY + GH - 6, 8, C.dim); txt((K.BOCT.v * 12 + K.BSEMI.v > 0 ? "+" : "") + (K.BOCT.v * 12 + K.BSEMI.v) + " st", GX + GW - 4, GY + GH - 6, 8, C.dim, "right");
+  } else if (kind === "warp") {
+    const w = frameWave(X.wa_ram(), K.POS.v, 0), wk = Math.round(K.WARP.v);
+    plotWave(w, C.grid, GX + 4, GY + 4, GW - 8, GH - 24);
+    plotWave(w, col, GX + 4, GY + 4, GW - 8, GH - 24, warpFn(wk, K.WAMT.v));
+    txt("Warp: " + ENUM.WARP[wk], GX + 4, GY + GH - 6, 8, C.dim);
+  } else if (kind === "unison") {
+    const n = Math.round(K.UNI.v), d = Math.pow(K.UDET.v, 1.6) * 120, sp = K.USPREAD.v;
+    g.strokeStyle = C.grid; g.beginPath(); g.moveTo(120, GY + 4); g.lineTo(120, GY + GH - 16); g.stroke();
+    txt("L", GX + 6, GY + 12, 8, C.lil); txt("R", GX + GW - 6, GY + 12, 8, C.lil, "right");
+    for (let u = 0; u < n; u++) { const xx = n > 1 ? u / (n - 1) * 2 - 1 : 0, cents = xx * d, y = GY + GH - 22 - (cents + 120) / 240 * (GH - 34), x = 120 + xx * sp * 100;
+      g.fillStyle = col; g.beginPath(); g.arc(x, y, u === Math.floor(n / 2) ? 4 : 3, 0, 7); g.fill(); }
+    txt(n + " voices, +-" + d.toFixed(0) + " ct", GX + 4, GY + GH - 6, 8, C.dim); txt(ENUM.UMODE[Math.round(K.UMODE.v)], GX + GW - 4, GY + GH - 6, 8, C.dim, "right");
+  } else if (kind === "filter") {
+    dbGrid(GX + 16, GY + 2, GW - 18, GH - 14, 12, -36, [12, 0, -12, -24, -36]); freqAxis(GY + GH);
+    curve(filterDb, 12, -36, col, col + "33");
+  } else if (kind === "env1" || kind === "env2") {
+    const e1 = kind === "env1";
+    envPlot(e1 ? K.ATK.v : K.E2A.v, e1 ? K.HOLD.v : 0, e1 ? K.DEC.v : K.E2D.v, e1 ? K.SUS.v : K.E2S.v, e1 ? K.REL.v : K.E2R.v, col, e1 ? pr[0] : pr[1]);
+  } else if (kind === "lfo1" || kind === "lfo2") {
+    const n = kind === "lfo1" ? 1 : 2, sh = Math.round(K["L" + n + "SHAPE"].v);
+    g.strokeStyle = C.grid; g.beginPath(); g.moveTo(GX, GY + GH / 2); g.lineTo(GX + GW, GY + GH / 2); g.stroke();
+    g.strokeStyle = col; g.lineWidth = 1.8; g.beginPath();
+    for (let i = 0; i <= 200; i++) { const x = GX + 4 + (GW - 8) * i / 200, y = GY + GH / 2 - lfoAt(sh, i / 100) * (GH * .38); i ? g.lineTo(x, y) : g.moveTo(x, y); } g.stroke();
+    const v = pr[n + 1] || 0; g.fillStyle = C.text; g.fillRect(GX + GW - 12, GY + GH / 2 - v * GH * .38 - 1.5, 10, 3);
+    const sy = Math.round(K["L" + n + "SYNC"].v); txt(sy ? "sync " + DIVS[sy - 1] : K["L" + n + "RATE"].v.toFixed(2) + " Hz", GX + 4, GY + GH - 6, 8, C.dim);
+  } else if (kind.startsWith("mod")) {
+    for (let m = 1; m <= 6; m++) {
+      const s = Math.round(K["M" + m + "S"].v), d = Math.round(K["M" + m + "D"].v), a = K["M" + m + "A"].v, y = GY + 6 + (m - 1) * 19, sel = kind === "mod" + m;
+      g.fillStyle = sel ? col + "33" : C.panel; g.fillRect(GX, y, GW, 16);
+      txt(m + "", GX + 5, y + 11, 8, sel ? col : C.lil); txt(SRC[s], GX + 16, y + 11, 8, s ? C.text : C.dim); txt(DST[d], GX + 90, y + 11, 8, d ? C.text : C.dim);
+      g.fillStyle = C.grid; g.fillRect(GX + 160, y + 6, 64, 4); g.fillStyle = col; const wv = a * 32; g.fillRect(GX + 192 + Math.min(0, wv), y + 6, Math.abs(wv), 4);
+    }
+  } else if (kind === "eq") {
+    dbGrid(GX + 16, GY + 2, GW - 18, GH - 14, 12, -24, [12, 6, 0, -12, -24]); freqAxis(GY + GH);
+    curve(f => (K.LOWCUT.v > 10.5 ? bqDb("hp", K.LOWCUT.v, .707, 0, f) : 0) + bqDb("ls", 120, .707, K.EQLO.v, f) + bqDb("peak", K.EQMF.v, .8, K.EQMID.v, f) + bqDb("hs", 8000, .707, K.EQHI.v, f), 12, -24, col, col + "33");
+  } else if (kind === "drive") {
+    const dr = 1 + K.DRV.v * 15, t = Math.round(K.DRVTYPE.v), mk = 1 / Math.sqrt(dr);
+    g.strokeStyle = C.grid; g.strokeRect(GX + 60, GY + 4, GH - 10, GH - 10);
+    g.strokeStyle = col; g.lineWidth = 1.8; g.beginPath();
+    for (let i = 0; i <= 100; i++) { const x = i / 50 - 1, xd = x * dr; let y = t === 0 ? Math.tanh(xd + .15) - Math.tanh(.15) : t === 1 ? Math.tanh(xd) * .9 + xd * .02 : Math.max(-1, Math.min(1, xd)); y = Math.max(-1, Math.min(1, y * Math.min(1, mk * 1.6)));
+      const px = GX + 60 + (GH - 10) * i / 100, py = GY + 4 + (GH - 10) / 2 - y * (GH - 10) / 2; i ? g.lineTo(px, py) : g.moveTo(px, py); } g.stroke();
+    txt("in", GX + 60 + (GH - 10) / 2, GY + GH + 0, 7, C.lil, "center"); txt(ENUM.DRVTYPE[t], GX + 4, GY + 14, 8, C.dim);
+  } else if (kind === "chorus") {
+    const nv = Math.round(K.CHMODE.v) + 1;
+    for (let v = 0; v < nv * 2; v++) { g.strokeStyle = v % 2 ? C.sky : col; g.lineWidth = 1.4; g.beginPath(); for (let i = 0; i <= 100; i++) { const x = GX + 4 + (GW - 8) * i / 100, y = GY + GH / 2 + Math.sin(i / 100 * 6.283 * 2 + v * Math.PI / nv) * K.CHDEPTH.v * (GH * .35); i ? g.lineTo(x, y) : g.moveTo(x, y); } g.stroke(); }
+    txt(K.CHRATE.v.toFixed(2) + " Hz, " + nv + (nv > 1 ? " voices" : " voice") + " a side", GX + 4, GY + GH - 6, 8, C.dim);
+  } else if (kind === "delay") {
+    const beats = DIVB[Math.round(K.DLDIV.v)], ms = beats * 60000 / K.TEMPO.v, fb = K.DLFB.v, ping = K.DLPING.v >= .5;
+    let a = 1; for (let k = 1; k <= 8; k++) { const x = GX + 8 + k * 26, h = a * (GH - 30) * Math.max(.05, K.DLMIX.v + .2); g.fillStyle = ping ? (k % 2 ? col : C.sky) : col; g.fillRect(x, GY + GH - 16 - h, 10, h); a *= fb; if (a < .02) break; }
+    txt(Math.round(ms) + " ms" + (ping ? ", ping-pong" : ""), GX + 4, GY + 12, 8, C.dim); if (ping) { txt("L", GX + GW - 20, GY + 12, 8, col); txt("R", GX + GW - 8, GY + 12, 8, C.sky); }
+  } else if (kind === "reverb") {
+    const t60 = .3 + K.RVSIZE.v * K.RVSIZE.v * 8, pre = K.RVPRE.v;
+    dbGrid(GX + 16, GY + 4, GW - 20, GH - 20, 0, -60, [0, -20, -40, -60]);
+    g.strokeStyle = col; g.lineWidth = 1.8; g.beginPath();
+    for (let i = 0; i <= 100; i++) { const t = i / 100 * Math.max(1, t60 * 1.2), db = t * 1000 < pre ? -60 : -60 * (t - pre / 1000) / t60, x = GX + 16 + (GW - 20) * i / 100, y = GY + 4 + (-Math.max(-60, db)) / 60 * (GH - 20); i ? g.lineTo(x, y) : g.moveTo(x, y); } g.stroke();
+    txt("decay " + t60.toFixed(1) + " s", GX + GW - 4, GY + GH - 4, 8, C.dim, "right");
+  } else if (kind === "disp") {
+    dbGrid(GX + 16, GY + 2, GW - 18, GH - 14, 1, 0, []); freqAxis(GY + GH);
+    curve(f => { const x = Math.log2(f / K.DSFREQ.v); return K.DSAMT.v * Math.exp(-x * x * (1 + K.DSPINCH.v * 6)) - .02; }, 1, 0, col, col + "33");
+    txt("group delay around " + fmt(K.DSFREQ, K.DSFREQ.v), GX + 4, GY + 12, 8, C.dim);
+  } else if (kind === "opto") {
+    grMeter(100, GY + 14, 40, GH - 34, pr[5] || 0, col, "gain reduction");
+    dbGrid(98, GY + 14, 0, GH - 34, 0, -24, [0, -6, -12, -18, -24]);
+  } else if (kind === "ott") {
+    ["low", "mid", "high"].forEach((nm, b) => grMeter(48 + b * 56, GY + 14, 36, GH - 34, pr[6 + b] || 0, col, nm, 18));
+    txt("+18", 40, GY + 18, 7, C.lil, "right"); txt("0", 40, GY + 14 + (GH - 34) / 2 + 3, 7, C.lil, "right"); txt("-18", 40, GY + GH - 18, 7, C.lil, "right");
+  } else if (kind === "mb") {
+    ["113", "1.4k", "8.2k", "top"].forEach((nm, b) => grMeter(40 + b * 48, GY + 14, 32, GH - 34, pr[9 + b] || 0, col, b < 3 ? "< " + nm : "> 8.2k"));
+    dbGrid(38, GY + 14, 0, GH - 34, 0, -24, [0, -6, -12, -18, -24]);
+  } else if (kind === "voices") {
+    const n = Math.round(pr[4] || 0), poly = Math.round(K.POLY.v);
+    for (let v = 0; v < 8; v++) { const x = GX + 14 + v * 26, on = v < n; g.fillStyle = v < poly ? (on ? col : C.panel) : "#120a22"; g.fillRect(x, GY + 30, 20, 40); g.strokeStyle = C.grid; g.strokeRect(x, GY + 30, 20, 40); }
+    txt(n + " playing, " + poly + " at most", GX + 4, GY + 90, 9, C.text); txt(ENUM.VMODE[Math.round(K.VMODE.v)] + (K.GLIDE.v > 0 ? ", glide " + fmt(K.GLIDE, K.GLIDE.v) : ""), GX + 4, GY + 104, 8, C.dim);
+  } else if (kind === "out") {
+    const dl = 20 * Math.log10(live.l + 1e-9), dr = 20 * Math.log10(live.r + 1e-9);
+    meterV(60, GY + 6, 22, GH - 22, dl, col, "L"); meterV(88, GY + 6, 22, GH - 22, dr, col, "R");
+    dbGrid(58, GY + 6, 0, GH - 22, 0, -48, [0, -6, -12, -24, -36, -48]);
+    const ceil = K.CEIL.v, cy = GY + 6 + (-ceil) / 48 * (GH - 22); g.strokeStyle = C.pink; g.beginPath(); g.moveTo(58, cy); g.lineTo(112, cy); g.stroke();
+    grMeter(150, GY + 6, 22, GH - 22, pr[13] || 0, C.orchid, "limiter", 12);
+  } else if (kind === "arp") {
+    const mask = RHY[Math.round(K.ARPRHY.v)], beat = ac ? ac.currentTime * K.TEMPO.v / 60 : 0, step = Math.floor(beat / DIVB[Math.round(K.ARPDIV.v)]) % 16;
+    for (let i = 0; i < 16; i++) { const x = GX + 6 + i * 14, on = (mask >> i) & 1; g.fillStyle = on ? (i === step && K.ARP.v >= .5 ? C.text : col) : C.panel; g.fillRect(x, GY + 30, 11, 30); }
+    txt(ENUM.ARPORD[Math.round(K.ARPORD.v)] + ", " + DIVS[Math.round(K.ARPDIV.v)] + ", " + Math.round(K.ARPOCT.v) + " oct", GX + 4, GY + 80, 9, C.text);
+    txt(K.ARP.v >= .5 ? (K.ARPLATCH.v >= .5 ? "on, hold" : "on") : "off (ARP button)", GX + 4, GY + 96, 8, K.ARP.v >= .5 ? col : C.dim);
+  }
+}
+function header(title, col, n, of) {
+  g.fillStyle = C.panel; g.fillRect(0, 0, 240, 18);
+  g.fillStyle = col; g.fillRect(0, 17, 240, 1);
+  txt(title, 5, 13, 10, col, "left", 700);
+  if (of > 1) for (let i = 0; i < of; i++) { g.fillStyle = i === n ? col : C.grid; g.fillRect(120 - of * 4 + i * 8, 7, 5, 5); }
+  txt(Math.round(K.TEMPO.v) + " BPM", 236, 13, 9, C.dim, "right");
+  if (K.ARP.v >= .5) txt("ARP", 186, 13, 8, C.orchid, "right", 700);
+}
+function cards(keys, col) {
+  for (let c = 0; c < 4; c++) {
+    const x = 3 + c * 59, y = 152, key = keys[c]; if (!key) continue;
+    const p = K[key], hot = c === touched && performance.now() - touchT < 1500;
+    g.fillStyle = hot ? col + "40" : C.panel; g.fillRect(x, y, 56, 84);
+    g.strokeStyle = hot ? col : C.line; g.lineWidth = 1; g.strokeRect(x + .5, y + .5, 55, 83);
+    txt(SHORT[key] || p.name, x + 28, y + 13, 8, col, "center", 600);
+    const n = toN(p, p.v), a0 = Math.PI * .75, a1 = a0 + Math.PI * 1.5 * n;
+    g.strokeStyle = C.grid; g.lineWidth = 4; g.beginPath(); g.arc(x + 28, y + 42, 16, a0, Math.PI * 2.25); g.stroke();
+    g.strokeStyle = col; g.beginPath();
+    if (p.lo < 0 && p.hi > 0 && !ENUM[key]) { const m = a0 + Math.PI * 1.5 * toN(p, 0); g.arc(x + 28, y + 42, 16, Math.min(m, a1), Math.max(m, a1)); } else g.arc(x + 28, y + 42, 16, a0, a1);
+    g.stroke();
+    let s = fmt(p, p.v); g.font = F(9, 600); while (g.measureText(s).width > 54 && s.length > 3) s = s.slice(0, -1);
+    txt(s, x + 28, y + 76, 9, C.text, "center", 600);
+  }
+}
+function homeScreen() {
+  const pr = PRESETS[cur] || { name: "", cat: "" };
+  g.fillStyle = C.panel; g.fillRect(0, 0, 240, 18); txt("WHISKERWAVE FM1", 5, 13, 9, C.lil, "left", 700); txt(Math.round(K.TEMPO.v) + " BPM", 236, 13, 9, C.dim, "right");
+  txt((cur + 1 < 10 ? "0" : "") + (cur + 1), 6, 44, 11, C.dim, "left", 700);
+  let nm = pr.name; g.font = F(18, 700); while (g.measureText(nm).width > 200 && nm.length > 4) nm = nm.slice(0, -1);
+  txt(nm, 28, 46, 18, C.text, "left", 700); txt(pr.cat, 28, 60, 10, C.sky);
+  g.save(); g.translate(0, 44); plotWave(frameWave(X.wa_ram(), K.POS.v, 0), C.sky, 8, 30, 170, 60); g.restore();
+  txt("A " + (TABLES[Math.round(K.TABLE.v)] || ""), 8, 180, 9, C.sky); txt(K.BON.v >= .5 ? "B " + (TABLES[Math.round(K.BTABLE.v)] || "") : "B off", 8, 194, 9, K.BON.v >= .5 ? C.mint : C.dim);
+  const dl = 20 * Math.log10(live.l + 1e-9), dr = 20 * Math.log10(live.r + 1e-9);
+  meterV(196, 70, 12, 130, dl, C.mint); meterV(212, 70, 12, 130, dr, C.mint);
+  for (const d of [0, -6, -12, -24, -48]) { const y = 70 + (-d) / 48 * 130; txt(d + "", 194, y + 3, 7, C.lil, "right"); }
+  const pk = 20 * Math.log10(Math.max(live.hl, live.hr) + 1e-9); txt((pk < -90 ? "-inf" : pk.toFixed(1)) + " dB", 210, 214, 8, C.text, "center");
+  txt("PRESETS: sound   ALGORITHM: table", 120, 232, 8, C.dim, "center");
+}
+let lastHold = 0;
+function frame(t) {
+  g.fillStyle = C.bg; g.fillRect(0, 0, 240, 240);
+  if (t - lastHold > 1500) { live.hl = live.l; live.hr = live.r; lastHold = t; }
+  if (group === "HOME") homeScreen();
+  else {
+    const P1 = PAGES[group], pg = P1.pages[sub];
+    header(pg[0], P1.color, sub, P1.pages.length);
+    graph(pg[2], P1.color);
+    cards(pg[1], P1.color);
+  }
+  if (msg && t - msgT < 1300) { g.fillStyle = "#0d0820ee"; g.fillRect(14, 96, 212, 40); g.strokeStyle = C.orchid; g.strokeRect(14.5, 96.5, 211, 39); let s = msg; g.font = F(12, 700); while (g.measureText(s).width > 200 && s.length > 4) s = s.slice(0, -1); txt(s, 120, 121, 12, C.text, "center", 700); }
+  live.l *= .97; live.r *= .97;
+  requestAnimationFrame(frame);
+}
+
+/* ================================================================ layout: the unit fills the window, no scrolling */
+const stage = document.getElementById("stage"); let scale = 1;
+function stageScale() { return scale; }
+function layout() { scale = Math.min(innerWidth / 1750, innerHeight / 1050); stage.style.transform = "translate(-50%,-50%) scale(" + scale + ")"; }
+window.addEventListener("resize", layout); layout();
+/* info bubbles after about a second */
+const tip = document.getElementById("tip"); let tipT = 0;
+function hideTip() { clearTimeout(tipT); tip.style.display = "none"; }
+document.addEventListener("pointerover", e => { const t = e.target.closest && e.target.closest("[data-tip]"); hideTip(); if (!t || e.pointerType === "touch") return;
+  tipT = setTimeout(() => { tip.textContent = t.dataset.tip; tip.style.display = "block"; const r = t.getBoundingClientRect(); tip.style.left = Math.min(r.left, innerWidth - 310) + "px"; tip.style.top = (r.bottom + 6 + 80 > innerHeight ? r.top - 70 : r.bottom + 6) + "px"; }, 900); });
+document.addEventListener("pointerdown", hideTip);
+
+X.wa_build_table(0); X.wa_build_bframe(0, 0, 0);
+drawButtons(); drawKeys(); requestAnimationFrame(frame);
+}
+</script>
+</body>
+</html>

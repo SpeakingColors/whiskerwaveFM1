@@ -255,6 +255,36 @@ int ww_active_voices(const ww_engine_t *e) { int n = 0; for (int i = 0; i < WW_S
 
 static float note_pitch(const ww_engine_t *e, int note) { return (float)note + P(OCT) * 12 + P(SEMI) + P(FINE) * .01f; }
 
+/* ------------------------------------------------------------------ the CPU budget (see WW_CPU_BUDGET) */
+static int osc_cost(int n) { return n <= 0 ? 0 : n <= 2 ? n * WW_COST_OSC_HQ : 2 * WW_COST_OSC_HQ + (n - 2) * WW_COST_OSC; }
+static int voice_cost(const ww_engine_t *e, const ww_voice_t *v, int na, int nb)
+{
+    return WW_COST_NOTE + ((int)P(FTYPE) ? WW_COST_FILT : 0) + osc_cost(na) + osc_cost(nb);
+}
+/* what the FX chain costs now (measured per block on the device, scaled where the cost scales) */
+static int fx_cost(const ww_engine_t *e)
+{
+    int c = 0;
+    if (P(LOWCUT) > 20.5f || P(EQLO) != 0 || P(EQMID) != 0 || P(EQHI) != 0) c += 112;
+    if (P(DRV) > 0) c += 300;
+    if (P(CHMIX) > 0) c += 268;
+    if (P(DLMIX) > 0) c += 149;
+    if (P(RVMIX) > 0) c += 510;
+    if (P(DSAMT) > 0) c += (int)(60.f * (P(DSAMT) * 16.f + 1.f));
+    if (P(OPTO) >= .5f) c += 60;
+    if (P(OTT) > 0) c += 398;
+    if (P(MB) >= .5f) c += 586;
+    if (P(CLIP) > 0) c += 220;
+    return c;
+}
+static int voices_cost(const ww_engine_t *e, const ww_voice_t *skip)
+{
+    int c = 0;
+    for (int i = 0; i < WW_SLOTS; i++) { const ww_voice_t *o = &e->v[i]; if (o != skip && o->state == 1) c += voice_cost(e, o, o->nu > o->capa ? o->nu : o->capa, o->nb > o->capb ? o->nb : o->capb); }
+    return c;
+}
+int ww_cpu_estimate(const ww_engine_t *e) { return WW_COST_IDLE + fx_cost(e) + voices_cost(e, 0); }
+
 static ww_voice_t *voice_start(ww_engine_t *e, int note, float vel, float start)
 {
     while (playing(e) >= (int)P(POLY)) {               /* steal: released voices first, then the oldest */
@@ -292,14 +322,21 @@ static ww_voice_t *voice_start(ww_engine_t *e, int note, float vel, float start)
     v->subph = 0;
     v->dive_ms = 0;
     v->nseed = rnd32(&e->rng) | 1u; v->nz_x[0] = v->nz_x[1] = v->nz_y[0] = v->nz_y[1] = 0;
-    /* the CPU budget: this note gets what the other notes leave, A and B in proportion, at least one voice each */
+    /* the CPU budget: this note gets what the others leave (A and B in proportion, at least one voice each); if not even
+     * that fits, the oldest notes give way, as when the Voices limit is reached */
     {
-        int used = 0;
-        for (int i = 0; i < WW_SLOTS; i++) if (&e->v[i] != v && e->v[i].state) used += e->v[i].nu + e->v[i].nb;
-        const int ra = (int)P(UNI), rb = P(BON) >= .5f ? (int)P(BUNI) : 0, req = ra + rb;
-        int avail = WW_OSC_BUDGET - used; if (avail < 1 + (rb > 0)) avail = 1 + (rb > 0);
-        if (req <= avail) { v->capa = ra; v->capb = rb; }
-        else { v->capa = ra * avail / req; if (v->capa < 1) v->capa = 1; v->capb = rb ? avail - v->capa : 0; if (rb && v->capb < 1) v->capb = 1; if (v->capb > rb) v->capb = rb; }
+        const int ra = (int)P(UNI), rb = P(BON) >= .5f ? (int)P(BUNI) : 0;
+        int left = WW_CPU_BUDGET - WW_COST_IDLE - fx_cost(e) - voices_cost(e, v);
+        while (left < voice_cost(e, v, 1, rb ? 1 : 0)) {
+            ww_voice_t *old = 0;
+            for (int i = 0; i < WW_SLOTS; i++) { ww_voice_t *o = &e->v[i]; if (o != v && o->state == 1 && (!old || o->age < old->age)) old = o; }
+            if (!old) break;
+            voice_fade(e, old);                       /* a fading voice is not counted: its 6 ms fit in the margin */
+            left = WW_CPU_BUDGET - WW_COST_IDLE - fx_cost(e) - voices_cost(e, v);
+        }
+        int na = ra, nb = rb;
+        while ((na > 1 || nb > 1) && voice_cost(e, v, na, nb) > left) { if (na * (rb ? rb : 1) >= nb * ra && na > 1) na--; else if (nb > 1) nb--; else na--; }
+        v->capa = na; v->capb = nb;
     }
     v->nu = 0; v->nb = 0;
     for (int k = 0; k < 2; k++) {
@@ -664,8 +701,7 @@ static void render_block(ww_engine_t *e, float *L, float *R)
     const float bw0 = e->b_w;
     { const float st = WW_BLOCK / (0.010f * e->sr); if (e->b_w < (float)e->b_side) { e->b_w += st; if (e->b_w > 1) e->b_w = 1; } else if (e->b_w > (float)e->b_side) { e->b_w -= st; if (e->b_w < 0) e->b_w = 0; } }
     const float bw1 = e->b_w;
-    int osc_total = 0;                                  /* oscillator voices now, against WW_OSC_BUDGET */
-    for (int vi = 0; vi < WW_SLOTS; vi++) if (e->v[vi].state) osc_total += (e->v[vi].nu > e->v[vi].capa ? e->v[vi].nu : e->v[vi].capa) + (e->v[vi].nb > e->v[vi].capb ? e->v[vi].nb : e->v[vi].capb);
+    int cpu_left = WW_CPU_BUDGET - ww_cpu_estimate(e);   /* what is left of the CPU budget, for voices that grow */
     for (int vi = 0; vi < WW_SLOTS; vi++) {
         ww_voice_t *v = &e->v[vi];
         if (!v->state) continue;
@@ -701,8 +737,8 @@ static void render_block(ww_engine_t *e, float *L, float *R)
         const float warpf = ww_clampf(G(WAMT) + d[8], 0, 1);
         /* voices this block: what the knobs ask, capped by the note's budget; growth only while the budget has room */
         int na = (int)P(UNI), nb = P(BON) >= .5f ? (int)P(BUNI) : 0;
-        if (na > v->capa) { const int grow = na - (v->nu > v->capa ? v->nu : v->capa); if (grow > 0 && osc_total + grow <= WW_OSC_BUDGET) { v->capa += grow; osc_total += grow; } if (na > v->capa) na = v->capa; }
-        if (nb > v->capb) { const int grow = nb - (v->nb > v->capb ? v->nb : v->capb); if (grow > 0 && osc_total + grow <= WW_OSC_BUDGET) { v->capb += grow; osc_total += grow; } if (nb > v->capb) nb = v->capb; }
+        if (na > v->capa) { const int c = osc_cost(na) - osc_cost(v->capa); if (c <= cpu_left) { cpu_left -= c; v->capa = na; } else na = v->capa; }
+        if (nb > v->capb) { const int c = osc_cost(nb) - osc_cost(v->capb); if (c <= cpu_left) { cpu_left -= c; v->capb = nb; } else nb = v->capb; }
         voice_unison(e, v, na, nb, pitch + dive, ww_clampf(G(UDET) + d[7], 0, 1), G(UBLEND), G(USPREAD), ww_clampf(d[6], -1, 1), warpf, ww_clampf(G(BUDET) + d[7], 0, 1));
         /* amp at the block's end: envelope, velocity, matrix level; reached sample by sample */
         const float vs = P(VELSENS);

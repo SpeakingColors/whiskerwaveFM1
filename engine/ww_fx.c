@@ -22,7 +22,7 @@ typedef struct {                     /* compressor and limiter state for one ban
 struct ww_fx_s {
     float sr;
     /* 1 */ bq_t lc, ls, pk, hs; bqs_t lcs[2], lss[2], pks[2], hss[2];
-    /* 2 */ float drv_x[2], drv_lp[2];
+    /* 2 */ float drv_x[2], drv_lp[2], drv_F[2]; int drv_type;
     /* 3 */ int16_t ch_buf[2][WW_CHORUS_LEN]; int ch_w; float ch_ph;
     /* 4 */ int16_t dl_buf[2][WW_DELAY_MAX]; int dl_w; float dl_time, dl_lp[2], dl_hp[2];
           float dl_x[2][80]; int dl_xi, dl_ph; float dl_s[2][40]; int dl_si; int dl_quiet;     /* the 2x decimator and interpolator */
@@ -32,7 +32,7 @@ struct ww_fx_s {
     /* 7 */ dyn_t op;
     /* 8 */ xover_t ott_x1, ott_x2; dyn_t ott[3];
     /* 9 */ xover_t mb_x1, mb_x2, mb_x3; dyn_t mb[4];
-    /* 10 */ xover_t mono_x; float mono_f; float dc_x[2], dc_y[2]; float clip_x[2];
+    /* 10 */ xover_t mono_x; float mono_f; float dc_x[2], dc_y[2]; float clip_x[2], clip_F[2];
              float la[2][WW_LIM_LA]; int la_w, lim_n; float lim_g, lim_peak[WW_LIM_LA];   /* lim_peak: the gain each sample needs */
     float m_opto, m_ott[3], m_mb[4], m_lim;
     float last_lc, last_lo, last_mf, last_mid, last_hi, last_ds_f, last_ds_q, last_rvlc;
@@ -169,11 +169,11 @@ void ww_fx_process(ww_fx_t *fx, const void *eng, float *L, float *R)
     if (G(EQLO) != fx->last_lo) { bq_set(&fx->ls, 3, 120, .7071f, G(EQLO), sr); fx->last_lo = G(EQLO); }
     if (G(EQMF) != fx->last_mf || G(EQMID) != fx->last_mid) { bq_set(&fx->pk, 2, G(EQMF), .8f, G(EQMID), sr); fx->last_mf = G(EQMF); fx->last_mid = G(EQMID); }
     if (G(EQHI) != fx->last_hi) { bq_set(&fx->hs, 4, 8000, .7071f, G(EQHI), sr); fx->last_hi = G(EQHI); }
-    const int eq_on = absf(G(EQLO)) > .01f || absf(G(EQMID)) > .01f || absf(G(EQHI)) > .01f;
-    for (int i = 0; i < WW_BLOCK; i++) {
+    const int eq_on = absf(G(EQLO)) > .01f || absf(G(EQMID)) > .01f || absf(G(EQHI)) > .01f, lc_on = G(LOWCUT) > 20.5f;
+    if (eq_on || lc_on) for (int i = 0; i < WW_BLOCK; i++) {
         float x[2] = {L[i], R[i]};
         for (int c = 0; c < 2; c++) {
-            float y = G(LOWCUT) > 10.5f ? bq(&fx->lc, &fx->lcs[c], x[c]) : x[c];
+            float y = lc_on ? bq(&fx->lc, &fx->lcs[c], x[c]) : x[c];
             if (eq_on) y = bq(&fx->hs, &fx->hss[c], bq(&fx->pk, &fx->pks[c], bq(&fx->ls, &fx->lss[c], y)));
             x[c] = y;
         }
@@ -184,33 +184,31 @@ void ww_fx_process(ww_fx_t *fx, const void *eng, float *L, float *R)
     const float drv = G(DRV);
     if (drv > 1e-4f) {
         const int type = (int)P(DRVTYPE);
+        #define LCB(v) (absf((v) + .15f) + ww_log2(1.f + ww_exp(-2.f * absf((v) + .15f))) * .69314718f - .69314718f)
+        #define TF(v) (absf(v) - ww_log2(1.f + absf(v)) * .69314718f)
+        #define HF(v) (absf(v) <= 1 ? (v) * (v) * .5f : absf(v) - .5f)
+        #define DF(v) (type == 0 ? LCB(v) : type == 1 ? TF(v) : HF(v))
+        if (type != fx->drv_type) { fx->drv_type = type; for (int c = 0; c < 2; c++) fx->drv_F[c] = DF(fx->drv_x[c]); }
         const float pre = 1.f + drv * 15.f, mk = 1.f / ww_exp2(.5f * ww_log2(pre)), mix = G(DRVMIX);
         const float tl = coef(1000.f / (6.283185f * (2000.f + 18000.f * G(DRVTONE))), sr);
         for (int i = 0; i < WW_BLOCK; i++) {
             float *io[2] = {&L[i], &R[i]};
             for (int c = 0; c < 2; c++) {
                 const float in = *io[c], x = in * pre, xp = fx->drv_x[c], d = x - xp;
-                float y;
-                if (type == 0) {        /* tube: tanh, a touch of even harmonics from a bias (removed again) */
-                    const float b = .15f, xb = x + b, xpb = xp + b;
-                    #define LC(v) (absf(v) + ww_log2(1.f + ww_exp(-2.f * absf(v))) * .69314718f - .69314718f)
-                    y = (absf(d) > 1e-4f) ? (LC(xb) - LC(xpb)) / d : ww_fast_tanh((xb + xpb) * .5f);
-                    y -= ww_fast_tanh(b);
-                    #undef LC
-                } else if (type == 1) { /* tape: x / (1 + |x|) */
-                    #define TF(v) (absf(v) - ww_log2(1.f + absf(v)) * .69314718f)
-                    y = (absf(d) > 1e-4f) ? (TF(x) - TF(xp)) / d : ((x + xp) * .5f) / (1.f + absf((x + xp) * .5f));
-                    #undef TF
-                } else {                /* hard */
-                    #define HF(v) (absf(v) <= 1 ? (v) * (v) * .5f : absf(v) - .5f)
-                    y = (absf(d) > 1e-4f) ? (HF(x) - HF(xp)) / d : ww_clampf((x + xp) * .5f, -1, 1);
-                    #undef HF
-                }
-                fx->drv_x[c] = x;
+                /* tube: tanh with a bias for a touch of even harmonics (removed again); tape: x / (1 + |x|); hard: clip */
+                const float F = DF(x), m = (x + xp) * .5f;
+                float y = (absf(d) > 1e-4f) ? (F - fx->drv_F[c]) / d
+                        : type == 0 ? ww_fast_tanh(m + .15f) : type == 1 ? m / (1.f + absf(m)) : ww_clampf(m, -1, 1);
+                if (type == 0) y -= ww_fast_tanh(.15f);
+                fx->drv_x[c] = x; fx->drv_F[c] = F;
                 fx->drv_lp[c] += (y * mk - fx->drv_lp[c]) * tl;
                 *io[c] = in + (fx->drv_lp[c] - in) * mix;
             }
         }
+        #undef LCB
+        #undef TF
+        #undef HF
+        #undef DF
     }
 
     /* 3 chorus: modulated delays. classic: one voice a side, opposite phase; wide: two a side; ensemble: three, 120 degrees */
@@ -352,11 +350,13 @@ void ww_fx_process(ww_fx_t *fx, const void *eng, float *L, float *R)
         if (G(DSFREQ) != fx->last_ds_f || q != fx->last_ds_q) { bq_set(&fx->ds, 5, G(DSFREQ), q, 0, sr); fx->last_ds_f = G(DSFREQ); fx->last_ds_q = q; }
         const float st = dsa * 16.f;
         const int n = (int)st; const float fr = st - (float)n;
+        for (int c = 0; c < 2; c++) for (int k = n + 1; k < 16; k++) fx->dss[c][k].z1 = fx->dss[c][k].z2 = 0;
         for (int i = 0; i < WW_BLOCK; i++) {
             float *io[2] = {&L[i], &R[i]};
             for (int c = 0; c < 2; c++) {
                 float y = *io[c], a = y, b = y;             /* a: after n stages, b: after n + 1 */
-                for (int k = 0; k < 16; k++) { y = bq(&fx->ds, &fx->dss[c][k], y); if (k == n - 1) a = y; if (k == n) b = y; }
+                const int last = n < 16 ? n : 15;
+                for (int k = 0; k <= last; k++) { y = bq(&fx->ds, &fx->dss[c][k], y); if (k == n - 1) a = y; if (k == n) b = y; }
                 if (n >= 16) a = b = y;
                 *io[c] = a + (b - a) * fr;
             }
@@ -490,10 +490,9 @@ void ww_fx_process(ww_fx_t *fx, const void *eng, float *L, float *R)
             float *io[2] = {&l, &r};
             for (int c = 0; c < 2; c++) {
                 const float x = *io[c] * cdrive * cinv, xp = fx->clip_x[c], d = x - xp;
-                #define LC(v) (absf(v) + ww_log2(1.f + ww_exp(-2.f * absf(v))) * .69314718f - .69314718f)
-                const float yy = (absf(d) > 1e-4f) ? (LC(x) - LC(xp)) / d : ww_fast_tanh((x + xp) * .5f);
-                #undef LC
-                fx->clip_x[c] = x;
+                const float F = absf(x) + ww_log2(1.f + ww_exp(-2.f * absf(x))) * .69314718f - .69314718f;   /* log cosh */
+                const float yy = (absf(d) > 1e-4f) ? (F - fx->clip_F[c]) / d : ww_fast_tanh((x + xp) * .5f);
+                fx->clip_x[c] = x; fx->clip_F[c] = F;
                 *io[c] = yy * ceil;
             }
         }

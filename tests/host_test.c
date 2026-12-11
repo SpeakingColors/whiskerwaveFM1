@@ -315,7 +315,7 @@ static void test_fx_safe(void)
 /* ---- every parameter at random, many times: never a bad sample, never over the ceiling */
 static void test_fuzz(void)
 {
-    uint32_t seed = 12345; int bad = 0, over = 0, runs = 0; double worst = 0;
+    uint32_t seed = 12345; int bad = 0, over = 0, runs = 0, cpu_max = 0, cpu_over = 0; double worst = 0;
     for (int run = 0; run < 400; run++) {
         ww_init(&E, SR);
         for (int i = 0; i < WW_NPARAMS; i++) {
@@ -330,7 +330,12 @@ static void test_fuzz(void)
         settle();
         for (int k = 0; k < 4; k++) ww_note_on(&E, 30 + (int)(seed % 60u) + k * 7, 1);
         float *r = malloc(sizeof(float) * 22080), *l = malloc(sizeof(float) * 22080);
-        for (int i = 0; i < 22050; i += WW_BLOCK) { ww_render_f(&E, l + i, r + i, WW_BLOCK); ww_service(&E); }
+        for (int i = 0; i < 22050; i += WW_BLOCK) {
+            ww_render_f(&E, l + i, r + i, WW_BLOCK); ww_service(&E);
+            const int fxc = ww_cpu_estimate(&E); if (fxc > cpu_max) cpu_max = fxc;
+            /* notes started with the FX already on must fit: the budget is checked at note on */
+            if (fxc > WW_CPU_BUDGET && i < WW_BLOCK * 4) cpu_over++;
+        }
         for (int i = 0; i < 22050; i++) {
             if (!isfinite(l[i]) || !isfinite(r[i])) bad++;
             else { const double a = fabs(l[i]) > fabs(r[i]) ? fabs(l[i]) : fabs(r[i]); if (a > ceil_g * 1.0001) over++; if (a > worst) worst = a; }
@@ -338,8 +343,10 @@ static void test_fuzz(void)
         for (int k = 0; k < 4; k++) ww_note_off(&E, 30 + (int)(seed % 60u) + k * 7);
         free(l); free(r); runs++;
     }
-    printf("fuzz: %d runs with every parameter at random (a quarter at the extremes): %d bad samples, %d over the ceiling, peak %.3f\n", runs, bad, over, worst);
+    printf("fuzz: %d runs with every parameter at random (a quarter at the extremes): %d bad samples, %d over the ceiling, peak %.3f;\n"
+           "      CPU estimate at most %d of %d device instructions a sample\n", runs, bad, over, worst, cpu_max, WW_CPU_BUDGET);
     CHECK(bad == 0 && over == 0, "fuzz: %d bad, %d over the ceiling", bad, over);
+    CHECK(cpu_over == 0, "fuzz: the CPU estimate went over the budget %d times", cpu_over);
 }
 
 static void test_ram(void)
