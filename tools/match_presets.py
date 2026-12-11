@@ -55,11 +55,12 @@ def distance(A, B):
     de = np.abs(A['env'][:n] - B['env'][:n])[me].mean() if me.any() else 0
     return ds + .5 * dw + .5 * de, ds, dw, de
 
-def target(name, pat):
+def target(name, pat, override=None):
     os.makedirs(CACHE, exist_ok=True)
-    out = os.path.join(CACHE, re.sub(r'\W+', '_', name) + '_' + pat + '.f32')
+    out = os.path.join(CACHE, re.sub(r'\W+', '_', name) + '_' + pat + ('_fix' if override else '') + '.f32')
     if not os.path.exists(out):
-        subprocess.run(['node', os.path.join(ROOT, 'tools/render_plugin_preset.js'), WWJS, os.path.join(PLUGIN, 'data/presets.json'), name, pat, out], check=True, cwd=PLUGIN)
+        subprocess.run(['node', os.path.join(ROOT, 'tools/render_plugin_preset.js'), WWJS, os.path.join(PLUGIN, 'data/presets.json'), name, pat, out]
+                       + ([json.dumps(override)] if override else []), check=True, cwd=PLUGIN)
     return features(load(out), pat)
 
 def fm1_args(p):

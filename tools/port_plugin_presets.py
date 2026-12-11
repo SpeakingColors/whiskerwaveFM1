@@ -32,7 +32,7 @@ BANK = [
     # FX
     ("Laser Riser", "FX"), ("Noise Riser", "FX"), ("Alien Sweep", "FX"), ("Impact Boom", "FX"), ("Metal Hit", "FX"),
 ]
-FIX = {"Rawstyle Square Lead": {"OCT_ALL": -1}}      # the user: an octave too high, he plays it with Semi -12 on both
+FIX = {"Rawstyle Square Lead": {"OCT_ALL": -1, "plugin": {"a.semi": -12, "b.semi": -12}}}   # the user: an octave too high; he plays it with Semi -12 on both
 
 PLUG_FILT = {0: 'Off', 1: 'LP 12', 2: 'LP 12', 3: 'LP 24', 4: 'LP 24', 5: 'HP 12', 6: 'HP 12', 7: 'HP 24', 8: 'BP 12', 9: 'BP 12',
              10: 'Notch', 11: 'BP 12', 14: 'Ladder 24', 15: 'Ladder 24', 16: 'Acid 18', 17: 'HP 24', 18: 'BP 12', 19: 'Dirty 12',
@@ -126,6 +126,11 @@ def translate(pp, defaults):
     if any(t in mst for t in ('maxi', 'comp', 'dmaster', 'mbc')): out['MB'] = 1
     if 'squeeze' in mst or 'squeeze' in first: out['OTT'] = (mst.get('squeeze') or first['squeeze'])['p'].get('depth', .6) * .6
     if 'exciter' in mst: out['EQHI'] = 2
+    # the arp
+    if g('arp.on'):
+        out.update(ARP=1, ARPORD={0: 0, 1: 1, 2: 2, 3: 5, 4: 4, 5: 6, 6: 2, 7: 8, 8: 9, 9: 4, 10: 11, 11: 10}.get(int(g('arp.mode')), 0),
+                   ARPDIV={0: 8, 1: 5, 2: 2, 3: 0, 4: 3, 5: 1}.get(int(g('arp.rate', 2)), 2), ARPOCT=int(max(1, min(4, g('arp.oct', 1)))),
+                   ARPGATE=g('arp.gate', .6), ARPSWING=g('arp.swing'), ARPLATCH=1 if g('arp.hold') else 0)
     return out
 
 FREE = {  # name: (lo, hi, step, kind)
@@ -146,7 +151,7 @@ def port(item):
     p = translate(pp, defaults)
     if name in FIX and 'OCT_ALL' in FIX[name]: p['OCT'] = p.get('OCT', 0) + FIX[name]['OCT_ALL']
     pat = M.PAT[cat]
-    T = M.target(name, pat)
+    T = M.target(name, pat, FIX.get(name, {}).get('plugin'))
     d0 = M.distance(M.render(p, pat, f'/tmp/port_{os.getpid()}.f32'), T)[0]
     free = {k: v for k, v in FREE.items() if k in p or k in ('EQLO', 'EQMID', 'EQMF', 'EQHI', 'WIDTH', 'LOWCUT')}
     for k in ('EQLO', 'EQMID', 'EQHI'): p.setdefault(k, 0)

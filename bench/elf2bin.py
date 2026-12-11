@@ -10,9 +10,10 @@ img = bytearray()
 for i in range(phnum):
     p_type, p_off, p_vaddr, p_paddr, p_filesz, p_memsz, p_flags, p_align = struct.unpack_from('<8I', d, phoff + i * phentsize)
     print(f'segment type {p_type} off {p_off:#x} vaddr {p_vaddr:#x} paddr {p_paddr:#x} filesz {p_filesz:#x} memsz {p_memsz:#x}', file=sys.stderr)
-    if p_type != 1 or p_filesz == 0 or p_paddr < base: continue
-    at = p_paddr - base
-    if len(img) < at + p_filesz: img.extend(b'\0' * (at + p_filesz - len(img)))
-    img[at:at + p_filesz] = d[p_off:p_off + p_filesz]
+    if p_type != 1 or p_filesz == 0 or p_paddr + p_filesz <= base: continue
+    skip = max(0, base - p_paddr)                      # a segment that starts with the ELF headers, below BASE
+    at = p_paddr + skip - base; n = p_filesz - skip
+    if len(img) < at + n: img.extend(b'\0' * (at + n - len(img)))
+    img[at:at + n] = d[p_off + skip:p_off + skip + n]
 open(sys.argv[2], 'wb').write(b'\0' * pad + bytes(img))
 print(f'{len(img)} bytes', file=sys.stderr)

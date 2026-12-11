@@ -1,13 +1,14 @@
 // Renders one WhiskerWave plugin factory preset with the plugin's own JS engine (parity tested against the C++ plugin)
 // to raw float32 stereo interleaved, for tools/match_presets.py.
-// usage: node render_plugin_preset.js ww-dsp.js presets.json "<name>" <pattern> <out.f32> [sr]
+// usage: node render_plugin_preset.js ww-dsp.js presets.json "<name>" <pattern> <out.f32> ['{"param": value}']
 // pattern: chord (45 57 64 69 held 2 s), lead (one note 69 held 2 s), bass (36 held 1.5 s, 43 0.5 s), arp (57 60 64 held 3 s), fx (60 held 3 s)
 const fs = require('fs');
 { let st = 0x9E3779B97F4A7C15n; const M = (1n << 64n) - 1n; Math.random = () => { st ^= (st << 13n) & M; st ^= st >> 7n; st ^= (st << 17n) & M; return Number(st >> 11n) / 9007199254740992; }; }
 const G = {}; new Function('G', fs.readFileSync(process.argv[2], 'utf8') + ';WWMAKE(G);')(G);
 const all = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
 const P = all.find(p => p.name === process.argv[4]); if (!P) { console.error('no preset ' + process.argv[4]); process.exit(1); }
-const pat = process.argv[5], out = process.argv[6], SR = +(process.argv[7] || 44100);
+const pat = process.argv[5], out = process.argv[6], SR = 44100;
+if (process.argv[7]) Object.assign(P.p, JSON.parse(process.argv[7]));   // overrides (the user's own fixes)
 const e = new G.Engine(SR); const pv = {}; for (const k in G.PR) pv[k] = G.PR[k].d; Object.assign(pv, P.p);
 for (const k in pv) e.setParam(k, pv[k]);
 'abcdef'.split('').forEach((o, i) => e.setTable(i, P.tabs[o], pv[o + '.sw'], pv[o + '.sk']));
